@@ -119,7 +119,11 @@ func updateCommand(c *client, args []string) int {
 	printSection("Refreshed", resp.Refreshed)
 	printSection("Updated", resp.Updated)
 	printSection("Stale", resp.Stale)
-	printSection("Removed", resp.Removed)
+	if len(resp.Errors) > 0 { // an update with errors removes nothing
+		printSection("Not found, not removed", resp.Removed)
+	} else {
+		printSection("Removed", resp.Removed)
+	}
 	if *verbose {
 		printSection("Unmodified", resp.Unmodified)
 	}

@@ -357,6 +357,9 @@ CORK_PORTS, CORK_INTERFACE, CORK_ENABLE_DISK_QUOTAS, CORK_PRUNE_AGE and the
 six CORK_WORKER_* tunables. Each is named in the log at startup if it is set,
 because a unit file grown from an orchestrator's is how they get here.
 
-Exit status is non-zero if anything failed to build or to be handed over.
+Exit status is non-zero if anything failed to build or to be handed over, or
+if the scan of the challenge directory reported an error. A challenge that
+does not parse, or one gone from the directory that a schema still builds,
+does not stop build: it deploys the rest first.
 `, os.Args[0])
 }
