@@ -752,6 +752,15 @@ bare submission prompts whose builds carry only a flag and lookup data, with
 no artifacts; payloads from older cmgr versions omit `delivery_type` entirely,
 in which case every build has instances as before.)
 
+**Note:** Each instance keeps the kind it was launched as: on-demand (by a
+learner) or part of a fixed set (by the converge). Changing a schema entry's
+`instance_count` between -1 and a fixed count stops the instances its builds
+ran as the other kind: the fixed set when it becomes on-demand, and learners'
+instances when it becomes fixed, after which the converge launches a fresh
+set. A learner's launch still in flight at the change is stopped by the next
+converge; until then it is pruned and stoppable as any on-demand instance,
+and the schema state does not list it among the fixed set.
+
 **Note:** Runtime env injection (`user_id` / `env`) is currently only exposed
 through the `cmgrd` REST API. The `cmgr` CLI commands (`start`, `playtest`,
 etc.) always launch instances with no injected env, so challenges that depend

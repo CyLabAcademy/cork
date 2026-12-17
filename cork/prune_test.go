@@ -53,6 +53,7 @@ func setupPruneTestFixture(t *testing.T, schema string, instanceCount int) (*Man
 
 	instance := &InstanceMetadata{
 		Build:      build.Id,
+		Dynamic:    instanceCount == DYNAMIC_INSTANCES,
 		Ports:      map[string]int{},
 		Containers: []string{},
 	}

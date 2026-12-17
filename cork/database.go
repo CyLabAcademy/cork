@@ -147,6 +147,7 @@ const schemaQuery string = `
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		is_finalized INTEGER NOT NULL DEFAULT 0 CHECK(is_finalized IN (0,1)),
 		worker TEXT NOT NULL DEFAULT '',
+		dynamic INTEGER NOT NULL DEFAULT 0 CHECK(dynamic IN (0,1)),
 		FOREIGN KEY (build) REFERENCES builds (id)
 			ON UPDATE RESTRICT ON DELETE RESTRICT
 	);
@@ -477,6 +478,13 @@ func (m *Manager) initDatabase() error {
 		}
 	}
 
+	// Migrate older DBs: instances gain their kind, taken from their build's
+	// count. A rebuild above drops the column; this derives it again.
+	if err = migrateInstanceDynamic(db); err != nil {
+		m.log.errorf("could not migrate instances.dynamic column: %s", err)
+		return err
+	}
+
 	// Port pools are per worker: reservePort reads one worker's assignments in
 	// the range and claimPort checks one port on one worker, so both want the
 	// worker first. The index on port alone stays for databases that have it.
@@ -583,6 +591,29 @@ func (m *Manager) migrateBuildSourceChecksums(db *sqlx.DB) error {
 		m.log.infof("recorded the current source generation on %d build(s) that predate builds.sourcechecksum", n)
 	}
 	return nil
+}
+
+// migrateInstanceDynamic adds instances.dynamic where it is missing. Each
+// existing instance takes its build's kind as it stands.
+func migrateInstanceDynamic(db *sqlx.DB) error {
+	var cols int
+	err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('instances') WHERE name = 'dynamic';").Scan(&cols)
+	if err != nil || cols > 0 {
+		return err
+	}
+	tx, err := db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err = tx.Exec("ALTER TABLE instances ADD COLUMN dynamic INTEGER NOT NULL DEFAULT 0 CHECK(dynamic IN (0,1));"); err != nil {
+		return err
+	}
+	_, err = tx.Exec("UPDATE instances SET dynamic = 1 WHERE build IN (SELECT id FROM builds WHERE instancecount = ?);", DYNAMIC_INSTANCES)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // rebuildInstancesTable recreates the `instances` table with the canonical

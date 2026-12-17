@@ -1491,7 +1491,7 @@ func (m *Manager) startContainers(build *BuildMetadata, instance *InstanceMetada
 		}
 
 		isDynamicInstance := "false"
-		if build.InstanceCount == DYNAMIC_INSTANCES {
+		if instance.Dynamic {
 			isDynamicInstance = "true"
 		}
 

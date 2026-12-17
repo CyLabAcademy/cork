@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/CyLabAcademy/cork/cork/dockerfiles"
@@ -421,6 +422,7 @@ func (m *Manager) newInstance(build *BuildMetadata, envVars map[string]string, l
 
 	iMeta := &InstanceMetadata{
 		Build:      build.Id,
+		Dynamic:    build.InstanceCount == DYNAMIC_INSTANCES,
 		Ports:      make(map[string]int),
 		Containers: []string{},
 	}
@@ -532,7 +534,9 @@ func (m *Manager) Stop(instance InstanceId) error {
 		return err
 	}
 
-	if bMeta.InstanceCount != DYNAMIC_INSTANCES {
+	// By the instance's kind: a learner's outlives its build turning fixed
+	// until the next converge, and stays theirs to stop.
+	if !iMeta.Dynamic || bMeta.InstanceCount == LOCKED {
 		return errors.New("locked build: change the schema definition to stop this instance")
 	}
 	return m.stopInstance(iMeta)
@@ -767,11 +771,11 @@ func (m *Manager) convergeSchema(schema *Schema) []error {
 		for _, buildMeta := range builds {
 			target := schema.Challenges[buildMeta.Challenge].InstanceCount
 			if !cMeta.NeedsInstance() {
-				// Checked before the on-demand/locked short-circuit so leftover
+				// Checked before the locked short-circuit so leftover
 				// placeholder instances are torn down even when the schema entry
-				// is DYNAMIC_INSTANCES or LOCKED.
+				// is LOCKED.
 				target = 0
-			} else if target == DYNAMIC_INSTANCES || target == LOCKED {
+			} else if target == LOCKED {
 				continue
 			}
 
@@ -787,25 +791,39 @@ func (m *Manager) convergeSchema(schema *Schema) []error {
 // under the restart limits. It is the instance half of a schema converge, and
 // what a rebuild runs for a persistent build once its restarts are done, so an
 // instance the restart could not keep is relaunched by the same update that
-// removed it. The caller resolves target (0 for a non-service challenge, and
-// nothing to do for DYNAMIC_INSTANCES or LOCKED) and holds updateMu.
+// removed it. The caller resolves target (0 for a non-service challenge; not
+// LOCKED) and holds updateMu.
+//
+// Instances of the other kind than target (Dynamic) are stopped, so a build
+// that changed kind keeps nothing it ran as the old one; those still
+// launching are left for the next converge. An on-demand target leaves the
+// learners' instances alone.
 func (m *Manager) convergeBuildInstances(buildMeta *BuildMetadata, cMeta *ChallengeMetadata, target int) []error {
 	errs := []error{}
 
-	instances, err := m.getBuildInstances(buildMeta.Id)
+	all, err := m.lookupBuildInstances(buildMeta.Id)
 	if err != nil {
 		return append(errs, err)
 	}
-	m.log.debugf("converging %s/%d: %d found, need %d", buildMeta.Challenge, buildMeta.Id, len(instances), target)
-	for i := target; i < len(instances); i++ {
-		iMeta, err := m.lookupInstanceMetadata(instances[i])
-		if err != nil {
-			errs = append(errs, err)
-			continue
+	dynamic := target == DYNAMIC_INSTANCES
+	instances := []*InstanceMetadata{}
+	for _, iMeta := range all {
+		if iMeta.Dynamic == dynamic {
+			instances = append(instances, iMeta)
+		} else if iMeta.IsFinalized {
+			m.log.infof("stopping instance %d of %s/%d: it was launched as the other kind than the build's instance count", iMeta.Id, buildMeta.Challenge, buildMeta.Id)
+			if err := m.stopInstance(iMeta); err != nil {
+				errs = append(errs, fmt.Errorf("instance %d of '%s' is of the other kind than its build's instance count and was not stopped: %w", iMeta.Id, buildMeta.Challenge, err))
+			}
 		}
+	}
+	if dynamic {
+		return errs
+	}
 
-		err = m.stopInstance(iMeta)
-		if err != nil {
+	m.log.debugf("converging %s/%d: %d found, need %d", buildMeta.Challenge, buildMeta.Id, len(instances), target)
+	for _, iMeta := range instances[min(target, len(instances)):] {
+		if err := m.stopInstance(iMeta); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -911,6 +929,12 @@ func (m *Manager) GetSchemaState(name string) ([]*ChallengeMetadata, error) {
 		build.Instances, err = m.lookupBuildInstances(build.Id)
 		if err != nil {
 			return nil, err
+		}
+		// Only the build's own kind: the platform shares a fixed build's
+		// instances with every learner, and a learner's must not be among them.
+		if build.InstanceCount != LOCKED {
+			dynamic := build.InstanceCount == DYNAMIC_INSTANCES
+			build.Instances = slices.DeleteFunc(build.Instances, func(i *InstanceMetadata) bool { return i.Dynamic != dynamic })
 		}
 		m.resolvePublicAddr(build.Instances...)
 
@@ -1035,13 +1059,11 @@ func (m *Manager) Prune() error {
 
 	m.log.debugf("pruning on-demand instances older than %s", m.pruneAge)
 
-	// On-demand instances belong to builds with instancecount == DYNAMIC_INSTANCES
-	// (-1). Every other instancecount is excluded: fixed-pool builds (a positive
-	// count, maintained by the schema converge loop) and LOCKED builds (-2, a
-	// removed/locked schema) must never be pruned here. Note this selects on
-	// instancecount, not the schema name: schema-defined dynamic challenges keep
-	// their real schema (e.g. "picoctf-2024"), so a name-based filter would miss
-	// them entirely.
+	// On-demand instances are those launched as one (instances.dynamic), which
+	// holds when their build's count has since changed kind: a fixed-pool
+	// instance on a build now on demand is the converge's to stop, containers
+	// and all, not a row to drop here. Instances of LOCKED builds (-2, a
+	// converge in progress or a schema being removed) are excluded too.
 	//
 	// This only clears the database rows (and, via ON DELETE CASCADE, their port
 	// and container assignments). It does not stop containers: by the time this
@@ -1061,7 +1083,7 @@ func (m *Manager) Prune() error {
 			SELECT i.id
 			FROM instances AS i
 			JOIN builds AS b ON i.build = b.id
-			WHERE b.instancecount = ?
+			WHERE i.dynamic = 1 AND b.instancecount != ?
 			AND (i.created_at IS NULL OR (i.is_finalized = 1 AND i.created_at < datetime('now', ?)))
 		);`
 
@@ -1071,7 +1093,7 @@ func (m *Manager) Prune() error {
 	// everything. Ceiling keeps the effective age >= configured and always >= 1s.
 	ageSeconds := int((m.pruneAge + time.Second - time.Nanosecond) / time.Second)
 
-	res, err := m.db.Exec(query, DYNAMIC_INSTANCES, fmt.Sprintf("-%d seconds", ageSeconds))
+	res, err := m.db.Exec(query, LOCKED, fmt.Sprintf("-%d seconds", ageSeconds))
 	if err != nil {
 		return err
 	}

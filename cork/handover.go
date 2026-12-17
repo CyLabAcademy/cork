@@ -83,8 +83,9 @@ type HandOver struct {
 // ErrNotInRegistry, or the registry or the database not answering.
 //
 // A build whose row already serves the generation delivered is left as it
-// is, instances included, so handing the same thing over twice changes
-// nothing -- the guarantee an update gives an unmodified challenge.
+// is, and what runs it is only converged to its count, so handing the same
+// thing over twice changes nothing -- the guarantee an update gives an
+// unmodified challenge.
 func (m *Manager) HandOverChallenge(id ChallengeId, handOver *HandOver, options UpdateOptions) (*ChallengeUpdates, error) {
 	if !m.externalBuildPlane {
 		return nil, ErrLocalBuildPlane
@@ -357,8 +358,8 @@ func (m *Manager) requireInRegistry(challenge *ChallengeMetadata) error {
 // reconcileBuild, which commits the generation and brings what runs it onto
 // it. A row that already serves exactly this generation is left alone
 // instead: the tags are the same and so are the bytes, so there is nothing
-// to commit and nothing to restart, and only the instance count -- the
-// schema's, which openBuild has just written -- is converged to. A build
+// to commit and nothing to restart, and only what runs it is converged: to
+// the instance count openBuild has just written, and to its kind. A build
 // that cannot be committed is dropped when the row was opened for it, or
 // left at its previous generation when it already had one, exactly as a
 // build whose rebuild failed (see rebuildBuilds), and reported.
@@ -436,13 +437,12 @@ func (m *Manager) commitHandedOverBuild(cMeta *ChallengeMetadata, delivered *Bui
 		// converge resolves both, and resolves them here the way
 		// convergeSchema does -- the non-service case first, so those
 		// placeholders are torn down whatever the count says. An on-demand
-		// build has no count to converge to; LOCKED never reaches this,
-		// since checkHandOver refuses a hand-over that names one.
+		// build is converged too, for what it ran as a fixed one; LOCKED
+		// never reaches this, since checkHandOver refuses a hand-over that
+		// names one.
 		target := build.InstanceCount
 		if !cMeta.NeedsInstance() {
 			target = 0
-		} else if target == DYNAMIC_INSTANCES {
-			return nil, nil
 		}
 		return nil, m.convergeBuildInstances(&build, cMeta, target)
 	}
