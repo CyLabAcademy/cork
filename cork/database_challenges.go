@@ -979,7 +979,9 @@ func (m *Manager) reconcileBuild(build *BuildMetadata, cMeta *ChallengeMetadata,
 		if !instance.IsFinalized {
 			continue
 		}
-		if build.InstanceCount == DYNAMIC_INSTANCES || !cMeta.NeedsInstance() {
+		// Only a fixed-pool instance of a fixed build is restarted: one of
+		// the other kind is the converge's to stop anyway.
+		if instance.Dynamic || build.InstanceCount == DYNAMIC_INSTANCES || !cMeta.NeedsInstance() {
 			if err = m.stopInstance(instance); err != nil {
 				errs = append(errs, err)
 			}

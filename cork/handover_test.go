@@ -332,7 +332,7 @@ func TestHandOverRepeatedLeavesWhatRunsItAlone(t *testing.T) {
 	// columns openInstance writes). On this plane a stop clears the records
 	// without docker, so a reconcile that ran here would take the row with
 	// it.
-	if _, err := f.m.db.Exec("INSERT INTO instances(build, lastsolved, is_finalized, worker) VALUES (?, 0, 1, '');", first.Id); err != nil {
+	if _, err := f.m.db.Exec("INSERT INTO instances(build, lastsolved, is_finalized, worker, dynamic) VALUES (?, 0, 1, '', 1);", first.Id); err != nil {
 		t.Fatal(err)
 	}
 	running := func() int {

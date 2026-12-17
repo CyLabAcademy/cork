@@ -202,7 +202,7 @@ func (m *Manager) releasePorts(instance *InstanceMetadata) {
 }
 
 func (m *Manager) openInstance(meta *InstanceMetadata) error {
-	res, err := m.db.NamedExec("INSERT INTO instances(build, lastsolved, worker) VALUES (:build, :lastsolved, :worker);", meta)
+	res, err := m.db.NamedExec("INSERT INTO instances(build, lastsolved, worker, dynamic) VALUES (:build, :lastsolved, :worker, :dynamic);", meta)
 
 	if err != nil {
 		m.log.errorf("failed to create instance entry: %s", err)

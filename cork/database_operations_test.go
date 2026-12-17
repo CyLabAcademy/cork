@@ -2159,12 +2159,12 @@ func TestInitDatabaseRepairsStaleIsFinalizedDefault(t *testing.T) {
 	}
 	// Mirror the pre-rebuild schema: created_at present, is_finalized added with
 	// the legacy DEFAULT 1. Seed one already-launched instance (default 1).
-	// The builds stub carries the flag/seed/format/challenge columns every real
-	// pre-checksum database has, so the builds.checksum and
-	// builds.sourcechecksum migrations' backfill queries can run against it
-	// (their challenges joins simply match nothing).
+	// The builds stub carries the flag/seed/format/challenge/instancecount
+	// columns every real pre-checksum database has, so the builds.checksum,
+	// builds.sourcechecksum and instances.dynamic migrations' backfill queries
+	// can run against it (their challenges joins simply match nothing).
 	legacy := `
-	CREATE TABLE builds (id INTEGER PRIMARY KEY, flag TEXT NOT NULL DEFAULT '', schema TEXT, seed INTEGER, format TEXT, challenge TEXT);
+	CREATE TABLE builds (id INTEGER PRIMARY KEY, flag TEXT NOT NULL DEFAULT '', schema TEXT, seed INTEGER, format TEXT, challenge TEXT, instancecount INTEGER);
 	CREATE TABLE instances (
 		id INTEGER PRIMARY KEY,
 		lastsolved INTEGER,

@@ -4770,7 +4770,7 @@ fi
 # ---------------- 14c. the schema's own hand on its persistent instance
 
 if (( FULL )); then
-  step "persistent instances answer to the schema alone: the platform may neither stop nor start one, and update-schema relaunches one the schema is missing"
+  step "persistent instances answer to the schema alone: the platform may neither stop nor start one, update-schema relaunches one the schema is missing, and a change to or from on-demand stops what ran as the other kind"
   # The persistent build carries instance_count 1, which is neither
   # DYNAMIC_INSTANCES (-1) nor LOCKED (-2), so Start and Stop both refuse it as
   # a "locked build" (cork/api.go:296 and :411): the only hand that moves this
@@ -4946,10 +4946,60 @@ if (( FULL )); then
   PERSIST_INST=$new_inst
   PERSIST_META=$nmeta
   PERSIST_WORKER=$WA
+
+  # (5) A change of kind. At -1 the fixed set's instance is stopped by the
+  # converge: no learner can stop it, and the on-demand prune passes it over.
+  sed 's/^\([[:space:]]*\)instance_count: 1$/\1instance_count: -1/' "$E2E_SCHEMA" >"$conv/ondemand.yaml"
+  ndiff=$(awk 'NR==FNR {a[FNR]=$0; next} a[FNR] != $0 {n++} END {print n+0}' "$E2E_SCHEMA" "$conv/ondemand.yaml")
+  [[ "$ndiff" == 1 ]] ||
+    fail "the on-demand copy of $E2E_SCHEMA differs from it on $ndiff line(s), expected exactly the one instance_count"
+  crc=0
+  cork update-schema "$conv/ondemand.yaml" >"$conv/out2" 2>"$conv/err2" || crc=$?
+  if (( crc != 0 )); then
+    sed 's/^/       /' "$conv/out2" "$conv/err2" || true
+    fail "cork update-schema exited $crc making $CH_PERSISTENT on-demand"
+  fi
+  assert_gone "$PERSIST_INST" "$WA" "$PERSIST_META"
+  [[ -z "$(persist_instances)" ]] ||
+    fail "$CH_PERSISTENT still records instance(s) '$(persist_instances | tr '\n' ' ')' after it became on-demand: the fixed set's instance was kept"
+  for id in "${OD_IDS[@]}"; do
+    [[ "$(api_status GET "/instances/$id")" == 200 ]] ||
+      fail "on-demand instance $id was torn down when another challenge changed kind"
+  done
+
+  # Back at 1, a learner's instance launched meanwhile is stopped rather than
+  # adopted as the fixed set, where the platform could never stop it.
+  retry 30 "worker $WA to report ok" health_is "$WA" ok
+  lmeta=$(launch "$PERSIST_BUILD" "e2e-user-kind" "e2e-value-kind")
+  learner=$(jq -r .id <<<"$lmeta")
+  [[ "$learner" =~ ^[0-9]+$ ]] ||
+    fail "the on-demand launch of build $PERSIST_BUILD returned no instance: $(head -c 160 <<<"$lmeta")"
+  crc=0
+  cork update-schema "$E2E_SCHEMA" >"$conv/out3" 2>"$conv/err3" || crc=$?
+  if (( crc != 0 )) && ! health_is "$WA" ok; then
+    note "the converge failed while $WA read '$(worker_health "$WA")'; converging once more"
+    retry 30 "worker $WA to report ok again" health_is "$WA" ok
+    crc=0
+    cork update-schema "$E2E_SCHEMA" >"$conv/out3" 2>"$conv/err3" || crc=$?
+  fi
+  if (( crc != 0 )); then
+    sed 's/^/       /' "$conv/out3" "$conv/err3" || true
+    fail "cork update-schema exited $crc making $CH_PERSISTENT a fixed set again"
+  fi
+  assert_gone "$learner" "$WA" "$lmeta"
+  new_inst=$(persist_instances)
+  [[ "$new_inst" =~ ^[0-9]+$ && "$new_inst" != "$learner" ]] ||
+    fail "$CH_PERSISTENT records instance(s) '$(tr '\n' ' ' <<<"$new_inst")' after it became a fixed set again, expected one fresh instance and not the learner's $learner"
+  nmeta=$(api GET "/instances/$new_inst")
+  assert_on_worker "$WA" "$nmeta"
+  nport=$(jq -r '.ports.socat // 0' <<<"$nmeta")
+  retry 30 "the persistent instance relaunched after the kind change at ${PUBLIC[$WA]}:$nport" tcp_says "${PUBLIC[$WA]}" "$nport" '' 'e2e-generation-2'
+  PERSIST_INST=$new_inst
+  PERSIST_META=$nmeta
   readd "$WB"
   DOWNED_WORKER=""
   rm -rf "$conv" "$lock_tmp"
-  ok "the platform's stop and start of the persistent instance were both refused as a locked build; a converge asking for none stopped it on $WA (containers and network gone, the build kept, the on-demand instances untouched) and the next update-schema relaunched it in ${ctook}s as instance $PERSIST_INST on ${PUBLIC[$WA]}:$nport serving generation 2, with $WA still taking placements"
+  ok "the platform's stop and start of the persistent instance were both refused as a locked build; a converge asking for none stopped it on $WA (containers and network gone, the build kept, the on-demand instances untouched) and the next update-schema relaunched it in ${ctook}s as instance $PERSIST_INST on ${PUBLIC[$WA]}:$nport serving generation 2, with $WA still taking placements; at -1 the fixed instance was torn down, and back at 1 a learner's instance was torn down rather than adopted"
 else
   deselect "the converge's stop and relaunch of the persistent instance"
 fi

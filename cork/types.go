@@ -354,13 +354,17 @@ type Image struct {
 
 type InstanceId int64
 type InstanceMetadata struct {
-	Id          InstanceId     `json:"id"`
-	IsFinalized bool           `json:"-" db:"is_finalized"`
-	Ports       map[string]int `json:"ports,omitempty"`
-	Containers  []string       `json:"containers"`
-	LastSolved  int64          `json:"last_solved"`
-	CreatedAt   *time.Time     `json:"created_at" db:"created_at"`
-	Build       BuildId        `json:"build_id"`
+	Id          InstanceId `json:"id"`
+	IsFinalized bool       `json:"-" db:"is_finalized"`
+	// Dynamic records that the instance was launched on demand, for a learner,
+	// rather than by the schema converge; it keeps its kind when its build's
+	// instance count changes kind.
+	Dynamic    bool           `json:"-" db:"dynamic"`
+	Ports      map[string]int `json:"ports,omitempty"`
+	Containers []string       `json:"containers"`
+	LastSolved int64          `json:"last_solved"`
+	CreatedAt  *time.Time     `json:"created_at" db:"created_at"`
+	Build      BuildId        `json:"build_id"`
 	// Worker is the IP of the docker worker hosting this instance; empty means
 	// the local (env-configured) daemon. Included in the JSON so API consumers
 	// get the host along with the ports.
