@@ -333,7 +333,9 @@ func (m *Manager) UpdateWithOptions(fp string, options UpdateOptions) *Challenge
 
 	if len(cu.Errors) == 0 {
 		err := m.removeChallenges(cu.Removed)
-		if err != nil {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			cu.Errors = append(cu.Errors, joined.Unwrap()...) // one per schema holding them
+		} else if err != nil {
 			cu.Errors = append(cu.Errors, err)
 		}
 	}

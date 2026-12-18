@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -82,22 +83,27 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 
 	// The tree first, as an operator runs 'update' before 'update-schema':
 	// a converge refuses to build a challenge whose source has moved since
-	// it was last recorded, and this is what records it. Its errors are
-	// warnings here -- a challenge that does not parse is one no schema can
+	// it was last recorded, and this is what records it. Its errors do not
+	// stop the deploy -- a challenge that does not parse is one no schema can
 	// name without the converge below failing on it too, and a corpus is
-	// larger than an event.
+	// larger than an event -- but they fail the run once it is done.
 	fmt.Println("scanning the challenge directory")
 	updates := mgr.Update("")
-	for _, err := range updates.Errors {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", err)
+	// A challenge retired from the tree and its schema in one change is
+	// held by that schema's builds until the converge below drops them.
+	rescan := stillBuiltOnly(updates.Errors)
+	if rescan {
+		fmt.Printf("  %d schema(s) still build challenges gone from the directory: scanning again once the schemas are converged\n", len(updates.Errors))
+	} else {
+		for _, err := range updates.Errors {
+			fmt.Fprintf(os.Stderr, "error: %s\n", err)
+		}
 	}
 	if scanDidNotHappen(updates) {
 		return runtimeError(fmt.Errorf(
 			"the challenge directory could not be scanned, so nothing here describes what is in it: fix the errors above and run again (building now would hand over the generation already on record)"))
 	}
-	fmt.Printf("  %d added, %d updated, %d refreshed, %d stale, %d unmodified, %d removed\n",
-		len(updates.Added), len(updates.Updated), len(updates.Refreshed),
-		len(updates.Stale), len(updates.Unmodified), len(updates.Removed))
+	fmt.Println(scanSummary(updates))
 
 	for _, schema := range schemas {
 		fmt.Printf("building schema '%s': %d challenge(s), flag format '%s'\n",
@@ -121,6 +127,14 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 		if moved > 0 {
 			fmt.Printf("  moved %d artifact bundle(s) into '%s'\n", moved, schema.Destination)
 		}
+	}
+	if rescan {
+		fmt.Println("scanning the challenge directory again")
+		updates = mgr.Update("")
+		for _, err := range updates.Errors {
+			fmt.Fprintf(os.Stderr, "error: %s\n", err)
+		}
+		fmt.Println(scanSummary(updates))
 	}
 
 	// What each schema built, read back from this plane's own database.
@@ -204,10 +218,34 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 			fmt.Printf("  converged '%s' on %s\n", schema.Name, out.route.name)
 		}
 	}
+	if len(updates.Errors) > 0 {
+		fmt.Fprintf(os.Stderr, "error: the scan of the challenge directory reported %d error(s), printed after 'scanning the challenge directory'; the deploy did not stop for them\n", len(updates.Errors))
+		failed = true
+	}
 	if failed {
 		return RUNTIME_ERROR
 	}
 	return NO_ERROR
+}
+
+// stillBuiltOnly reports a scan whose only errors are removals refused for
+// builds a schema still has, which a converge can release.
+func stillBuiltOnly(errs []error) bool {
+	return len(errs) > 0 && !slices.ContainsFunc(errs, func(err error) bool {
+		return !errors.Is(err, cork.ErrChallengesStillBuilt)
+	})
+}
+
+// scanSummary is the scan's one line. A scan with errors removes nothing
+// (UpdateWithOptions), so what it did not find is still on record: gone, or
+// a challenge that did not parse.
+func scanSummary(u *cork.ChallengeUpdates) string {
+	removed := fmt.Sprintf("%d removed", len(u.Removed))
+	if len(u.Errors) > 0 && len(u.Removed) > 0 {
+		removed = fmt.Sprintf("%d not found by the scan and not removed", len(u.Removed))
+	}
+	return fmt.Sprintf("  %d added, %d updated, %d refreshed, %d stale, %d unmodified, %s",
+		len(u.Added), len(u.Updated), len(u.Refreshed), len(u.Stale), len(u.Unmodified), removed)
 }
 
 // forBuilding is the schema as this plane converges it: every build on

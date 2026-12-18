@@ -390,6 +390,11 @@ func printChallenges(challenges []*cork.ChallengeMetadata, verbose bool) {
 // them into. Unmodified is the one bucket that is usually everything, so it
 // is printed only when asked for.
 func printChanges(status *cork.ChallengeUpdates, verbose bool) {
+	// An update with errors removes nothing.
+	removed := "Removed"
+	if len(status.Errors) > 0 {
+		removed = "Not found, not removed"
+	}
 	for _, section := range []struct {
 		title string
 		of    []*cork.ChallengeMetadata
@@ -400,7 +405,7 @@ func printChanges(status *cork.ChallengeUpdates, verbose bool) {
 		{"Refreshed", status.Refreshed, false},
 		{"Updated", status.Updated, false},
 		{"Stale", status.Stale, false},
-		{"Removed", status.Removed, false},
+		{removed, status.Removed, false},
 	} {
 		if len(section.of) == 0 || (section.quiet && !verbose) {
 			continue

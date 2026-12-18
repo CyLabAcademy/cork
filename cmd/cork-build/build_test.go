@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,6 +276,50 @@ func TestScanDidNotHappen(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := scanDidNotHappen(tc.updates); got != tc.want {
 				t.Errorf("scanDidNotHappen = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// A scan with errors removes nothing, so its summary must not say it did.
+func TestScanSummary(t *testing.T) {
+	chal := []*cork.ChallengeMetadata{{Id: "a/one"}}
+	bad := []error{errors.New("bad")}
+	for _, tc := range []struct {
+		name    string
+		updates *cork.ChallengeUpdates
+		want    string
+	}{
+		{"a clean removal", &cork.ChallengeUpdates{Removed: chal}, "1 removed"},
+		{"a removal an error stopped", &cork.ChallengeUpdates{Errors: bad, Unmodified: chal, Removed: chal}, "1 not found by the scan and not removed"},
+		{"errors and nothing gone", &cork.ChallengeUpdates{Errors: bad, Unmodified: chal}, "1 unmodified, 0 removed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scanSummary(tc.updates); !strings.HasSuffix(got, tc.want) {
+				t.Errorf("scanSummary = %q, want it to end %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only a scan whose every error is a removal a schema's builds refused is
+// scanned again once the schemas are converged.
+func TestStillBuiltOnly(t *testing.T) {
+	held := fmt.Errorf("%w by schema 'event': 'old/x'", cork.ErrChallengesStillBuilt)
+	other := errors.New("old/y: problem.md does not parse")
+	for _, tc := range []struct {
+		name string
+		errs []error
+		want bool
+	}{
+		{"no errors", nil, false},
+		{"held by two schemas", []error{held, held}, true},
+		{"held, and another error", []error{held, other}, false},
+		{"another error", []error{other}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stillBuiltOnly(tc.errs); got != tc.want {
+				t.Errorf("stillBuiltOnly = %v, want %v", got, tc.want)
 			}
 		})
 	}

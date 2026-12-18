@@ -2,8 +2,11 @@ package cork
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -638,6 +641,9 @@ func (m *Manager) updateChallenges(updatedChallenges []*ChallengeMetadata, selec
 }
 
 func (m *Manager) removeChallenges(removedChallenges []*ChallengeMetadata) error {
+	if err := m.challengesHeldBySchemas(removedChallenges); err != nil {
+		return err
+	}
 	txn := m.db.MustBegin()
 	for _, metadata := range removedChallenges {
 		// This should throw an error and cause a rollback when builds exist for
@@ -660,6 +666,32 @@ func (m *Manager) removeChallenges(removedChallenges []*ChallengeMetadata) error
 	}
 
 	return nil
+}
+
+// ErrChallengesStillBuilt is the refusal to remove challenges gone from the
+// directory that a schema still has builds of, one error per schema.
+var ErrChallengesStillBuilt = errors.New("challenges gone from the challenge directory are still built")
+
+// challengesHeldBySchemas names, per schema, the challenges about to be
+// removed that it still has builds of. Their rows cannot go (builds restrict
+// the delete), and the bare constraint error says neither which nor why.
+func (m *Manager) challengesHeldBySchemas(challenges []*ChallengeMetadata) error {
+	held := map[string][]string{}
+	for _, metadata := range challenges {
+		names := []string{}
+		if err := m.db.Select(&names, "SELECT DISTINCT schema FROM builds WHERE challenge = ?;", metadata.Id); err != nil {
+			return err
+		}
+		for _, schema := range names {
+			held[schema] = append(held[schema], "'"+string(metadata.Id)+"'")
+		}
+	}
+	errs := []error{}
+	for _, schema := range slices.Sorted(maps.Keys(held)) {
+		errs = append(errs, fmt.Errorf("%w by schema '%s': %s; drop them from that schema and converge it, or remove the schema if it is retired (remove-schema %s); no challenge was removed",
+			ErrChallengesStillBuilt, schema, strings.Join(held[schema], ", "), schema))
+	}
+	return errors.Join(errs...)
 }
 
 // Database representation of ContainerOptions
