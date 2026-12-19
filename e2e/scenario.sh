@@ -249,6 +249,7 @@ RT_B_CORKD=""
 EDITED_META=""        # a challenge metadata file a step edited under CORK_DIR
 ORPHAN_TAG=""         # a content tag an update deliberately orphaned, which cork never reclaims
 STOPPED_REGISTRY=""   # outer container id of the registry this run stopped
+PAUSED_REGISTRY=""    # outer container id of the registry this run paused
 STALL_REGISTRY=""     # outer container id of the stand-in that accepts and never answers
 PROBE_BUILD=""        # a build made by hand that still owes a destroy
 # The registry-identity step tags a challenge image on a worker under a
@@ -277,6 +278,8 @@ cleanup() {
   if [[ -n "$PROBE_WORKER" ]]; then
     worker_status "$PROBE_WORKER" "/images/$E2E_REGISTRY/$PROBE_REPO:$PROBE_TAG?noprune=1" -X DELETE >/dev/null 2>&1 || true
   fi
+  # Before anything below that pushes to the registry.
+  if [[ -n "$PAUSED_REGISTRY" ]]; then outer_ctl "$PAUSED_REGISTRY" unpause >/dev/null 2>&1 || true; fi
   if [[ -n "$MAKE_TAG_DELETED" ]]; then
     # Push it back from the builder, which holds the image and cork's
     # read-write certs.d identity: a run that died mid-step must not leave the
@@ -3505,9 +3508,8 @@ ok "persistent instance $PERSIST_INST restarted in place on $w:$port (same addre
 
 # BLOCK 2 -- insert after e2e/scenario.sh:1228 (the `ok` that closes the
 # "update, generation 2" step), before the generation-3 step. Uses ART_TMP,
-# ART_G1 and PERSIST_FLAG from block 1 and defines ART_G2 and
-# PERSIST_CHECKSUM_G2 for block 3; all three blocks share one FULL gate, so
-# the chain is never half-defined.
+# ART_G1 and PERSIST_FLAG from block 1 and defines ART_G2; all three blocks
+# share one FULL gate, so the chain is never half-defined.
 # ============================================================================
 
 # ------------------------------ 9b. the rebuilt build's artifacts
@@ -3554,7 +3556,6 @@ if (( FULL )); then
     fail "build $PERSIST_BUILD reports has_artifacts=false after its rebuild although it still publishes two files"
   [[ "$(jq -r .flag <<<"$pbuild")" == "$PERSIST_FLAG" ]] ||
     fail "build $PERSIST_BUILD's flag changed across the rebuild: every artifact a player had already downloaded would decrypt to the wrong answer"
-  PERSIST_CHECKSUM_G2=$(jq -r .checksum <<<"$pbuild") # the failed-rebuild step below asserts the rolled-back row keeps exactly this
   tar -xzOf "$ART_G2" secret.enc >"$ART_TMP/secret-g2.enc" ||
     fail "could not read secret.enc out of the rebuilt bundle for build $PERSIST_BUILD"
   if (( ${ART_OPENSSL:-0} )); then
@@ -4125,7 +4126,7 @@ else
 fi
 
 if (( FULL )); then
-step "preload: every worker holds every image the schema launches before any launch asks for one; a redeploy is pulled onto both and the generation it replaced is removed from both, kept as stale where a container still uses it until nothing does; preload-remove lists what it leaves"
+step "preload: every worker holds every image the schema launches before any launch asks for one; a redeploy is pulled onto both and the generation it replaced is removed from both, kept as stale where a container still uses it until nothing does"
 # What the schema launches: each service build's non-builder images.
 preload_want() {
   local challenge seed checksum host
@@ -4235,7 +4236,185 @@ stale_gone() {
 retry 60 "both workers to delete $HOLDER_STALE once nothing uses it" stale_gone
 HOLDER_WORKER=""
 note "$WA kept generation 5 as $HOLDER_STALE while a container used it, and both workers deleted it once none did"
+IMAGE_TAG[$CH_ONDEMAND]=$OD_TAG_PRELOAD
+ok "preloaded ${#PRELOAD_WANT[@]} image(s) onto both workers ahead of any launch, followed a redeploy onto both and removed the generation it replaced from both, keeping it as stale on $WA until a container there let it go"
 
+step "preload across a scale-in and back: a worker draining when a redeploy lands pulls and deletes nothing; purged and back with its old disk, its leftovers go before its preload pulls the new generations and deletes the old ones, a launch placed there meanwhile serves the new generation, and a worker scaled in again mid-pull catches up the same way"
+# An event fleet scales while fixes go out, and a worker scaled in comes back
+# from the warm pool with the disk it left with. The one scaled in here holds
+# no persistent instance, so the redeploy restarts that in place: a relaunch
+# elsewhere is reported as an update error, which is not this step's subject.
+if [[ "$(api GET "/instances/$PERSIST_INST" | jq -r .worker)" == "$WA" ]]; then
+  SCALED=$WB
+  STAY=$WA
+else
+  SCALED=$WA
+  STAY=$WB
+fi
+stale_ref() { printf '%s:stale-%s\n' "${1%:*}" "${1##*:}"; }
+# holds_current <ip>: every image the schema now launches, and no replaced
+# generation under its own tag or a stale one.
+holds_current() {
+  local tags ref
+  tags=$(worker_tags "$1")
+  for ref in "${SCALE_AFTER[@]}"; do
+    grep -qxF -- "$ref" <<<"$tags" || return 1
+  done
+  for ref in "${SCALE_REPLACED[@]}"; do
+    if grep -qxF -e "$ref" -e "$(stale_ref "$ref")" <<<"$tags"; then return 1; fi
+  done
+}
+scaled_preload() { # scaled_preload <jq test>: on $SCALED's line of preload-list
+  api GET /preloads | jq -e --arg s "$SCHEMA_NAME" --arg ip "$SCALED" \
+    "[.[] | select(.schema == \$s) | .workers[] | select(.ip == \$ip)] | length == 1 and (.[0] | $1)" >/dev/null
+}
+scaled_join() {
+  [[ "$(api_status POST /workers "$(jq -cn --arg ip "$SCALED" --arg p "${PUBLIC[$SCALED]}" '{ip: $ip, public: $p}')")" == 201 ]] ||
+    fail "POST /workers for $SCALED was not a 201"
+  retry 30 "worker $SCALED to rejoin and report ok" reachable_is "$SCALED" ok
+}
+scaled_leave() {
+  [[ "$(api_status PATCH "/workers/$SCALED" '{"health":"down"}')" == 204 ]] ||
+    fail "PATCH /workers/$SCALED {\"health\":\"down\"} was not a 204"
+  reachable_is "$SCALED" down || fail "worker $SCALED is not down on the read right after the PATCH"
+}
+mapfile -t SCALE_BEFORE < <(preload_want)
+retry 30 "both workers to report ok" all_workers_ok
+ensure_instance_on "$SCALED" 80
+drained=$(instance_on "$SCALED")
+drained_meta=${INST_META[$drained]}
+
+# Scale-in starts, and a redeploy of both challenges lands during the drain.
+DRAINED_WORKER=$SCALED # the EXIT trap re-adds it if anything below fails
+scaled_leave
+SCALE_GEN=51
+set_generation $SCALE_GEN both
+out=$(cork update --prune-old) ||
+  fail "cork update exited non-zero redeploying $CH_ONDEMAND and $CH_PERSISTENT while $SCALED drained: $out"
+sed 's/^/       /' <<<"$out"
+grep -q "  $CH_ONDEMAND$" <<<"$out" || fail "$CH_ONDEMAND was not rebuilt"
+grep -q "  $CH_PERSISTENT$" <<<"$out" || fail "$CH_PERSISTENT was not rebuilt"
+mapfile -t SCALE_AFTER < <(preload_want)
+before_lines=$(printf '%s\n' "${SCALE_BEFORE[@]}")
+after_lines=$(printf '%s\n' "${SCALE_AFTER[@]}")
+SCALE_REPLACED=()
+SCALE_ADDED=()
+for ref in "${SCALE_BEFORE[@]}"; do grep -qxF -- "$ref" <<<"$after_lines" || SCALE_REPLACED+=("$ref"); done
+for ref in "${SCALE_AFTER[@]}"; do grep -qxF -- "$ref" <<<"$before_lines" || SCALE_ADDED+=("$ref"); done
+added_lines=$(printf '%s\n' "${SCALE_ADDED[@]}")
+grep -q "^$E2E_REGISTRY/$CH_ONDEMAND:" <<<"$added_lines" && grep -q "^$E2E_REGISTRY/$CH_PERSISTENT:" <<<"$added_lines" ||
+  fail "the redeploy did not give both $CH_ONDEMAND and $CH_PERSISTENT a new image to preload: $(tr '\n' ' ' <<<"$added_lines")"
+(( ${#SCALE_REPLACED[@]} == ${#SCALE_ADDED[@]} )) ||
+  fail "the redeploy replaced ${#SCALE_REPLACED[@]} preloaded image(s) with ${#SCALE_ADDED[@]}"
+for ref in "${SCALE_REPLACED[@]}"; do
+  case "$ref" in
+    "$E2E_REGISTRY/$CH_ONDEMAND:"*|"$E2E_REGISTRY/$CH_PERSISTENT:"*) ;;
+    *) fail "the redeploy of $CH_ONDEMAND and $CH_PERSISTENT replaced $ref, an image of a challenge it did not touch" ;;
+  esac
+done
+
+# The drained player's stop was DB-only, as every stop on a down worker is:
+# the record goes, the containers wait on the box for its termination.
+[[ "$(api_status GET "/instances/$drained")" == 404 ]] ||
+  fail "instance $drained on the draining $SCALED outlived the redeploy of its build"
+assert_on_worker "$SCALED" "$drained_meta"
+forget "$drained"
+for id in "${OD_IDS[@]}"; do
+  assert_torn_down "$id"
+done
+OD_IDS=()
+pmeta=$(api GET "/instances/$PERSIST_INST")
+[[ "$(jq -r .worker <<<"$pmeta")" == "$STAY" ]] ||
+  fail "persistent instance $PERSIST_INST moved from $STAY to $(jq -r .worker <<<"$pmeta") over a redeploy that could restart it in place"
+retry 30 "persistent instance $PERSIST_INST to serve generation $SCALE_GEN" \
+  tcp_says "$(jq -r .worker_public <<<"$pmeta")" "$(jq -r .ports.socat <<<"$pmeta")" '' "e2e-generation-$SCALE_GEN"
+PERSIST_META=$pmeta
+
+# The pass a landing build kicks can reach its deletes before the update has
+# stopped what uses them, leaving stale tags; one asked for now starts after.
+cork preload-add "$SCHEMA_NAME" >/dev/null || fail "cork preload-add $SCHEMA_NAME, to ask for a pass, failed"
+retry 120 "$STAY to hold generation $SCALE_GEN of both challenges and nothing earlier" holds_current "$STAY"
+# The negative control, read once $STAY has finished: a worker being scaled
+# in gets no pass, so it pulled nothing and deleted nothing.
+for ref in "${SCALE_ADDED[@]}"; do
+  if has_line "$ref" worker_tags "$SCALED"; then fail "the down worker $SCALED pulled $ref: a worker being scaled in got a preload pass"; fi
+done
+for ref in "${SCALE_REPLACED[@]}"; do
+  has_line "$ref" worker_tags "$SCALED" || fail "the down worker $SCALED lost $ref: a worker being scaled in got a preload pass"
+done
+scaled_preload ".reachable == \"down\" and .held < ${#SCALE_AFTER[@]}" ||
+  fail "preload-list does not show $SCALED as down and short of the redeployed images, so an operator would read a box holding the old generation as caught up"
+[[ "$(api_status DELETE "/workers/$SCALED")" == 204 ]] || fail "DELETE /workers/$SCALED was not a 204"
+assert_on_worker "$SCALED" "$drained_meta"
+note "$SCALED drained through the redeploy and was purged holding the ${#SCALE_REPLACED[@]} replaced image(s) and the drained instance's containers; $STAY moved to generation $SCALE_GEN"
+
+if (( OUTER )); then
+  # Scaled in again mid-pull: with the registry paused, the catch-up pull
+  # waits on its TLS handshake (dockerd gives up after ten seconds).
+  zot=$(compose_container zot)
+  [[ -n "$zot" ]] || fail "compose container for the registry (service zot) not found"
+  PAUSED_REGISTRY=$zot
+  outer_ctl "$zot" pause
+  scaled_join
+  retry 20 "$SCALED's preload pass to be pulling from the paused registry" scaled_preload '(.pulling // "") != ""'
+  scaled_leave
+  [[ "$(api_status DELETE "/workers/$SCALED")" == 204 ]] || fail "DELETE /workers/$SCALED, mid-pull, was not a 204"
+  outer_ctl "$zot" unpause
+  PAUSED_REGISTRY=""
+  note "$SCALED came back with the registry paused and was scaled in again while its preload pass was pulling"
+else
+  skip "a worker scaled in mid-pull (pausing the registry needs the outer docker socket)"
+fi
+
+# The return. reconcileWorker runs before the worker turns ok, and its
+# preload pass starts after, so the drain's leftovers are gone first.
+scaled_join
+DRAINED_WORKER=""
+# Placed while it catches up (best effort: the pass may already be done), a
+# launch there pulls for itself. It must serve the new generation, or be
+# refused as a retryable 503.
+scale_placed=() scale_refused=0
+for i in 81 82; do
+  out=$(try_launch "$OD_BUILD" "e2e-user-$i" "e2e-value-$i")
+  code=${out%%$'\n'*}
+  body=${out#*$'\n'}
+  case "$code" in
+    200|201) track "$body" "$i"; scale_placed+=("$(jq -r .id <<<"$body")") ;;
+    503) scale_refused=$(( scale_refused + 1 )) ;;
+    *) fail "launch $i while $SCALED caught up returned HTTP $code, expected a placement or a retryable 503: $(head -c 200 <<<"$body")" ;;
+  esac
+done
+orphan_gone "$SCALED" "$drained" "$drained_meta" ||
+  fail "worker $SCALED reported ok with the leftovers of drained instance $drained still on it"
+on_scaled=0
+for id in "${scale_placed[@]}"; do
+  check_ondemand "${INST_META[$id]}" "${INST_USER[$id]}" "E2E_GENERATION=$SCALE_GEN"
+  if [[ "${INST_WORKER[$id]}" == "$SCALED" ]]; then on_scaled=$(( on_scaled + 1 )); fi
+done
+(( on_scaled > 0 || scale_refused > 0 )) ||
+  fail "two launches over two ok workers both went to $STAY: the returned $SCALED did not rejoin round robin"
+# No stale tag may be left: nothing used the old generation by the time the
+# returned worker's pass deleted it, and no later pass would come to clear it.
+retry 120 "$SCALED to catch up to generation $SCALE_GEN of both challenges and delete what it brought back" holds_current "$SCALED"
+caught_up() {
+  api GET /preloads | jq -e --arg s "$SCHEMA_NAME" --argjson n "${#SCALE_AFTER[@]}" \
+    '[.[] | select(.schema == $s)] | length == 1 and (.[0].workers | length == 2
+      and all(.held == $n and .last_pass != null and (.pulling // "") == "" and ((.failed // []) | length == 0)))' >/dev/null
+}
+retry 60 "preload-list to show both workers caught up" caught_up
+out=$(cork preload-list)
+sed 's/^/       /' <<<"$out"
+(( $(grep -c ' ready$' <<<"$out") == 2 )) || fail "preload-list does not show both workers ready after $SCALED caught up"
+for id in "${OD_IDS[@]}"; do
+  cork stop "$id"
+  assert_gone "$id" "${INST_WORKER[$id]}" "${INST_META[$id]}"
+done
+OD_IDS=()
+IMAGE_TAG[$CH_ONDEMAND]=$(image_tag "$(api GET "/builds/$OD_BUILD")" challenge)
+IMAGE_TAG[$CH_PERSISTENT]=$(image_tag "$(api GET "/builds/$PERSIST_BUILD")" challenge)
+ok "$SCALED, drained when generation $SCALE_GEN of both challenges landed, pulled and deleted nothing while down; back with its old disk, its leftovers went before it took placements, ${#scale_placed[@]} launch(es) ($on_scaled on it) served generation $SCALE_GEN and $scale_refused were refused as retryable, and it caught up and deleted the ${#SCALE_REPLACED[@]} replaced image(s) with no stale tag left; preload-list shows both ready"
+
+step "preload-remove: the schema goes back to on-demand pulls, and corkd lists what it leaves on the workers"
 out=$(cork preload-remove "$SCHEMA_NAME") || fail "cork preload-remove $SCHEMA_NAME failed: $out"
 sed 's/^/       /' <<<"$out"
 # Nothing else is preloaded, so all the schema launches now leaves corkd's
@@ -4247,7 +4426,6 @@ for ref in "${PRELOAD_RELEASED[@]}"; do
   grep -qx "  $ref" <<<"$out" || fail "preload-remove did not list $ref among the images corkd no longer cleans up"
 done
 [[ "$(cork preload-list)" == "no schema is preloaded" ]] || fail "preload-list still shows a preload after preload-remove"
-IMAGE_TAG[$CH_ONDEMAND]=$OD_TAG_PRELOAD
 # Back to the shape the later steps expect: tracked instances on both workers.
 retry 30 "both workers to report ok after the rebuild" all_workers_ok
 for i in 70 71; do
@@ -4257,11 +4435,13 @@ done
 ensure_instance_on "$WB" 72
 ensure_instance_on "$WA" 73
 for id in "${OD_IDS[@]}"; do
-  check_ondemand "${INST_META[$id]}" "${INST_USER[$id]}" "E2E_GENERATION=$PRELOAD_GEN"
+  check_ondemand "${INST_META[$id]}" "${INST_USER[$id]}" "E2E_GENERATION=$OD_GEN"
 done
-ok "preloaded ${#PRELOAD_WANT[@]} image(s) onto both workers ahead of any launch, followed a redeploy onto both and removed the generation it replaced from both, keeping it as stale on $WA until a container there let it go, then handed the schema back to on-demand pulls, listing the ${#PRELOAD_RELEASED[@]} image(s) it leaves on the workers, with ${#OD_IDS[@]} instances serving generation $PRELOAD_GEN"
+ok "handed the schema back to on-demand pulls, listing the ${#PRELOAD_RELEASED[@]} image(s) it leaves on the workers, with ${#OD_IDS[@]} instances serving generation $OD_GEN"
 else
   deselect "preload"
+  deselect "preload across a scale-in and back"
+  deselect "preload-remove"
 fi
 
 
@@ -4922,11 +5102,10 @@ if (( FULL )); then
   (( nport >= PORT_LOW && nport <= PORT_HIGH )) ||
     fail "the relaunched persistent instance $new_inst took port $nport, outside CORK_PORTS $PORT_LOW-$PORT_HIGH: the port the stopped instance held was never released, or the reservation ran outside the range"
   assert_on_worker "$WA" "$nmeta"
-  # It really serves, and serves the generation the run last built for it: the
-  # persistent source has carried the generation-2 marker since the
-  # generation-2 step (set_generation 3 and 4 pass "ondemand" and leave
-  # $PERSISTENT_SRC alone), so a relaunch off a stale image fails here.
-  retry 30 "the relaunched persistent instance at $npub:$nport" tcp_says "$npub" "$nport" '' 'e2e-generation-2'
+  # It really serves, and serves the generation the run last built for it
+  # (PERSIST_GEN, which set_generation stamped into $PERSISTENT_SRC), so a
+  # relaunch off a stale image fails here.
+  retry 30 "the relaunched persistent instance at $npub:$nport" tcp_says "$npub" "$nport" '' "e2e-generation-$PERSIST_GEN"
   # A launch the converge issues is a launch like any other as far as the box
   # is concerned: nothing about it may take the worker out of the fleet. Read
   # at once rather than retried -- an ejection here would probe its way back
@@ -4993,13 +5172,13 @@ if (( FULL )); then
   nmeta=$(api GET "/instances/$new_inst")
   assert_on_worker "$WA" "$nmeta"
   nport=$(jq -r '.ports.socat // 0' <<<"$nmeta")
-  retry 30 "the persistent instance relaunched after the kind change at ${PUBLIC[$WA]}:$nport" tcp_says "${PUBLIC[$WA]}" "$nport" '' 'e2e-generation-2'
+  retry 30 "the persistent instance relaunched after the kind change at ${PUBLIC[$WA]}:$nport" tcp_says "${PUBLIC[$WA]}" "$nport" '' "e2e-generation-$PERSIST_GEN"
   PERSIST_INST=$new_inst
   PERSIST_META=$nmeta
   readd "$WB"
   DOWNED_WORKER=""
   rm -rf "$conv" "$lock_tmp"
-  ok "the platform's stop and start of the persistent instance were both refused as a locked build; a converge asking for none stopped it on $WA (containers and network gone, the build kept, the on-demand instances untouched) and the next update-schema relaunched it in ${ctook}s as instance $PERSIST_INST on ${PUBLIC[$WA]}:$nport serving generation 2, with $WA still taking placements; at -1 the fixed instance was torn down, and back at 1 a learner's instance was torn down rather than adopted"
+  ok "the platform's stop and start of the persistent instance were both refused as a locked build; a converge asking for none stopped it on $WA (containers and network gone, the build kept, the on-demand instances untouched) and the next update-schema relaunched it in ${ctook}s as instance $PERSIST_INST on ${PUBLIC[$WA]}:$nport serving generation $PERSIST_GEN, with $WA still taking placements; at -1 the fixed instance was torn down, and back at 1 a learner's instance was torn down rather than adopted"
 else
   deselect "the converge's stop and relaunch of the persistent instance"
 fi
@@ -5654,6 +5833,13 @@ if (( FULL )); then
   ppub=$(jq -r .worker_public <<<"$pm_before")
   pport=$(jq -r .ports.socat <<<"$pm_before")
   pworker=$(jq -r .worker <<<"$pm_before")
+  # What the build serves now, whichever generation earlier steps left: the
+  # failed rebuild must leave the row and the bundle exactly so.
+  pchecksum_before=$(api GET "/builds/$PERSIST_BUILD" | jq -r .checksum)
+  ART_BEFORE="$ART_TMP/persist-before-fail.tar.gz"
+  src=$(artifact_file "$PERSIST_BUILD") ||
+    fail "build $PERSIST_BUILD has no bundle under $ART_ROOT before the failing rebuild"
+  cp "$src" "$ART_BEFORE" || fail "could not copy $src"
   # What the builder and the registry hold for this challenge before the failed
   # rebuild. The push waits for validation (publishImages, cork/docker.go), so
   # a generation that fails it never reaches zot; the local untag on the
@@ -5728,8 +5914,8 @@ if (( FULL )); then
   [[ "$(api_status GET "/builds/$PERSIST_BUILD")" == 200 ]] ||
     fail "build $PERSIST_BUILD is gone after a rebuild that failed validation: a failed update rolls the row back, it does not delete it"
   pbuild=$(api GET "/builds/$PERSIST_BUILD")
-  [[ "$(jq -r .checksum <<<"$pbuild")" == "$PERSIST_CHECKSUM_G2" ]] ||
-    fail "build $PERSIST_BUILD's checksum moved to $(jq -r .checksum <<<"$pbuild") after a rebuild that failed validation, expected the generation-2 value $PERSIST_CHECKSUM_G2: the row was finalized for a build that never validated"
+  [[ "$(jq -r .checksum <<<"$pbuild")" == "$pchecksum_before" ]] ||
+    fail "build $PERSIST_BUILD's checksum moved to $(jq -r .checksum <<<"$pbuild") after a rebuild that failed validation, expected the $pchecksum_before it held before: the row was finalized for a build that never validated"
   [[ "$(jq -r .flag <<<"$pbuild")" == "$PERSIST_FLAG" ]] ||
     fail "build $PERSIST_BUILD's flag changed although its rebuild failed"
   [[ "$(jq -r .has_artifacts <<<"$pbuild")" == true ]] ||
@@ -5749,19 +5935,19 @@ if (( FULL )); then
     fail "the bundle for build $PERSIST_BUILD after the failed rebuild holds '$members': the staged generation-4 archive (the one publishing e2e-extra.txt) was promoted although validateBuild rejected the build; the failure path must remove the staged file, not rename it (cork/docker.go:826-829)"
   gen=$(tar -xzOf "$ART_FAIL" time.txt) ||
     fail "could not read time.txt out of the bundle published after the failed rebuild"
-  [[ "$gen" == "e2e-generation-2" ]] ||
-    fail "the bundle for build $PERSIST_BUILD carries '$gen' in time.txt after the failed rebuild, expected the generation-2 archive that is still the installed one"
-  same_bytes "$ART_G2" "$ART_FAIL" ||
+  [[ "$gen" == "e2e-generation-$persist_gen_before" ]] ||
+    fail "the bundle for build $PERSIST_BUILD carries '$gen' in time.txt after the failed rebuild, expected the generation-$persist_gen_before archive that is still the installed one"
+  same_bytes "$ART_BEFORE" "$ART_FAIL" ||
     fail "the archive served for build $PERSIST_BUILD is not byte for byte the one it served before the failed rebuild: something wrote to <id>.tar.gz on a path that may only ever touch the staged copy"
 
   # And what the rolled-back build still runs: untouched, at the same address,
-  # still serving generation 2. A failed update that tore down its persistent
+  # still serving the generation it served. A failed update that tore down its persistent
   # instance would take the challenge off the board entirely.
   pm_after=$(api GET "/instances/$PERSIST_INST")
   [[ "$(jq -r .worker <<<"$pm_after")" == "$pworker" && "$(jq -r .ports.socat <<<"$pm_after")" == "$pport" ]] ||
     fail "persistent instance $PERSIST_INST moved from $pworker:$pport to $(jq -r .worker <<<"$pm_after"):$(jq -r .ports.socat <<<"$pm_after") over a rebuild that failed: a build that never validated must not restart anything"
-  retry 15 "persistent instance $PERSIST_INST at $ppub:$pport to still serve generation 2 after the failed rebuild" \
-    tcp_says "$ppub" "$pport" '' 'e2e-generation-2'
+  retry 15 "persistent instance $PERSIST_INST at $ppub:$pport to still serve generation $persist_gen_before after the failed rebuild" \
+    tcp_says "$ppub" "$pport" '' "e2e-generation-$persist_gen_before"
   if (( ${#OD_IDS[@]} )); then
     [[ "$(api_status GET "/instances/${OD_IDS[0]}")" == 200 ]] ||
       fail "on-demand instance ${OD_IDS[0]} was torn down by an update that only rebuilt $CH_PERSISTENT, and failed at that"
@@ -5832,7 +6018,7 @@ if (( FULL )); then
   # two challenges rebuilt and why it does not assert that only one was.
   set_generation "$persist_gen_before" persistent
   rm -rf "$ART_TMP"
-  ok "the rebuild was refused for publishing an unreferenced artifact; the build row kept its checksum, flag and has_artifacts; the generation-2 bundle is still the published one, byte for byte; instance $PERSIST_INST kept serving at $ppub:$pport; a dry run named $CH_PERSISTENT Stale; the builder is back to the tags it held and the registry holds exactly the tags it held"
+  ok "the rebuild was refused for publishing an unreferenced artifact; the build row kept its checksum, flag and has_artifacts; the generation-$persist_gen_before bundle is still the published one, byte for byte; instance $PERSIST_INST kept serving at $ppub:$pport; a dry run named $CH_PERSISTENT Stale; the builder is back to the tags it held and the registry holds exactly the tags it held"
 else
   deselect "a failed rebuild keeps serving the previous archive"
 fi
