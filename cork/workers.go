@@ -352,6 +352,10 @@ type workerConn struct {
 	// failure to escalate against, where a box that has simply never come up
 	// is not.
 	fromRecovery bool
+	// unplacedSince is when the worker was ejected from placement, inherited
+	// from the conn this one replaced so the log can report the whole outage
+	// (see outageStart). Zero if there was none; same write rule.
+	unplacedSince time.Time
 	// daemonFailed is set the first time something actually fails against
 	// this worker's daemon, and separates the two ways a conn can be
 	// unresponsive: not yet proved reachable, or proved unreachable. Every
@@ -449,7 +453,7 @@ func (m *Manager) initWorkers() error {
 			m.log.infof("worker %s: down since %s, as worker-down left it; worker-add returns it to placement",
 				row.Ip, downSince.UTC().Format(time.RFC3339))
 		}
-		w, err := m.newWorkerConn(row.Ip, row.Public, false, downSince)
+		w, err := m.newWorkerConn(row.Ip, row.Public, false, time.Time{}, downSince)
 		if err != nil {
 			return err
 		}
@@ -486,9 +490,10 @@ func workerTLSConfig() (*tls.Config, error) {
 	return cfg, nil
 }
 
-// newWorkerConn builds a worker's conn and starts it. downSince is non-zero
-// only for a worker initWorkers restores down.
-func (m *Manager) newWorkerConn(ip, public string, fromRecovery bool, downSince time.Time) (*workerConn, error) {
+// newWorkerConn builds a worker's conn and starts it. unplacedSince is the
+// outageStart of the conn it replaces, if any, and downSince is non-zero only
+// for a worker initWorkers restores down.
+func (m *Manager) newWorkerConn(ip, public string, fromRecovery bool, unplacedSince, downSince time.Time) (*workerConn, error) {
 	tlsCfg, err := workerTLSConfig()
 	if err != nil {
 		m.log.errorf("could not load worker TLS material: %s", err)
@@ -550,8 +555,9 @@ func (m *Manager) newWorkerConn(ip, public string, fromRecovery bool, downSince 
 		w.reason.Store(&reason)
 	}
 	// Before the goroutine below exists, which is the only thing that makes
-	// this plain field safe to read from it.
+	// these plain fields safe to read from it.
 	w.fromRecovery = fromRecovery
+	w.unplacedSince = unplacedSince
 	go m.runWorker(w)
 	return w, nil
 }
@@ -972,9 +978,20 @@ func (m *Manager) setReachable(w *workerConn, to workerReachable, reason string)
 				close(w.unreachCh)
 			}
 		}
-		if reason != "" {
+		// Ejection and its recovery at WARN, so production's default level
+		// shows how often workers drop out of placement and for how long.
+		switch {
+		case prev == workerReachableOk && to == workerUnresponsive:
+			m.log.warnf("worker %s: %s -> %s (%s)", w.ip, prev, to, reason)
+		case to == workerReachableOk && !w.unplacedSince.IsZero():
+			m.log.warnf("worker %s: %s -> %s after %s out of placement", w.ip, prev, to,
+				time.Since(w.unplacedSince).Round(time.Second))
+		case to == workerReachableOk && w.fromRecovery:
+			// The giving up logged an error; this says it ended.
+			m.log.warnf("worker %s: %s -> %s after its first reconcile gave up", w.ip, prev, to)
+		case reason != "":
 			m.log.infof("worker %s: %s -> %s (%s)", w.ip, prev, to, reason)
-		} else {
+		default:
 			m.log.infof("worker %s: %s -> %s", w.ip, prev, to)
 		}
 		return true
@@ -1022,6 +1039,20 @@ func (m *Manager) eject(w *workerConn, reason string) {
 	}
 }
 
+// outageStart is when an unresponsive worker was ejected from placement: at
+// this conn's last transition if it had joined, else whatever it inherited.
+// Zero for a worker that is ok, is down, or has never joined.
+func (w *workerConn) outageStart() time.Time {
+	switch {
+	case workerReachable(w.reachable.Load()) != workerUnresponsive:
+		return time.Time{}
+	case w.retired.Load():
+		return time.Unix(0, w.since.Load())
+	default:
+		return w.unplacedSince
+	}
+}
+
 // recoverWorker brings an unresponsive worker back, by replacing its conn
 // rather than clearing its flags — which is also exactly what worker-add
 // does, and for the same reasons.
@@ -1064,7 +1095,7 @@ func (m *Manager) recoverWorker(w *workerConn) {
 		return
 	}
 
-	fresh, err := m.newWorkerConn(w.ip, w.public, true, time.Time{})
+	fresh, err := m.newWorkerConn(w.ip, w.public, true, w.outageStart(), time.Time{})
 	if err != nil {
 		// Rebuilding the client failed (TLS material unreadable): leave the
 		// worker ejected and try again on the next probe.
@@ -1325,12 +1356,17 @@ func (m *Manager) AddWorker(ip, public string) error {
 		}
 	}
 
-	w, err := m.newWorkerConn(ip, public, false, time.Time{})
+	old, ok := m.workers[ip]
+	var unplaced time.Time
+	if ok {
+		unplaced = old.outageStart()
+	}
+	w, err := m.newWorkerConn(ip, public, false, unplaced, time.Time{})
 	if err != nil {
 		return err
 	}
 
-	if old, ok := m.workers[ip]; ok {
+	if ok {
 		close(old.done)
 		old.cli.Close()
 		m.workers[ip] = w

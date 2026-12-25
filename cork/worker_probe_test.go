@@ -1,6 +1,7 @@
 package cork
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -555,5 +556,106 @@ func TestOneSlowContainerListIsNotFatal(t *testing.T) {
 	}
 	if d.lists.Load() < 2 {
 		t.Fatal("the store was never listed again, so nothing could have cleared the suspicion and this proved nothing")
+	}
+}
+
+// Production logs at warn, so an ejection and whatever ends it must both show
+// there. A first join that nothing went wrong before stays at info, and one
+// that followed a failed reconcile must not read as an outage.
+func TestEjectionAndRecoveryLogAtWarn(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		from, to     workerReachable
+		reason       string
+		fromRecovery bool
+		out          time.Duration
+		want         string // "" for nothing at warn
+	}{
+		{"ejected", workerReachableOk, workerUnresponsive, "ping refused", false, 0,
+			"ok -> unresponsive (ping refused)"},
+		{"recovered", workerUnresponsive, workerReachableOk, "", true, 5 * time.Minute,
+			"unresponsive -> ok after 5m0s out of placement"},
+		{"re-added while ejected", workerUnresponsive, workerReachableOk, "", false, 5 * time.Minute,
+			"unresponsive -> ok after 5m0s out of placement"},
+		{"first join after a failed reconcile", workerUnresponsive, workerReachableOk, "", true, 0,
+			"unresponsive -> ok after its first reconcile gave up"},
+		{"first join", workerUnresponsive, workerReachableOk, "", false, 0, ""},
+		{"taken down", workerReachableOk, workerDown, downReason, false, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			m := &Manager{log: captureLog(&logged)}
+			w := testWorkerConn(tc.from)
+			w.fromRecovery = tc.fromRecovery
+			if tc.out > 0 {
+				w.unplacedSince = time.Now().Add(-tc.out)
+			}
+			m.setReachable(w, tc.to, tc.reason)
+			got := logged.String()
+			if tc.want == "" {
+				if got != "" {
+					t.Errorf("logged at warn: %s", got)
+				}
+				return
+			}
+			if !strings.Contains(got, "WARN:") || !strings.Contains(got, "worker 10.0.0.1: "+tc.want) {
+				t.Errorf("want %q at warn; log:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+// The outage runs from the ejection, not from the latest failed attempt, and
+// a worker that was never ejected has none, however its conn is replaced.
+func TestReplacedConnInheritsTheOutageStart(t *testing.T) {
+	timing := probeTiming()
+	timing.controlTimeout = 5 * time.Millisecond
+	timing.pollInterval = 5 * time.Millisecond
+	timing.pingTimeout = 5 * time.Millisecond
+	timing.maxMisses = 1
+	inherited := time.Now().Add(-time.Hour)
+	lastTransition := time.Now().Add(-time.Minute)
+
+	recoverIt := func(m *Manager, w *workerConn) error { m.recoverWorker(w); return nil }
+	readd := func(m *Manager, w *workerConn) error { return m.AddWorker(w.ip, "") }
+
+	for _, tc := range []struct {
+		name      string
+		replace   func(*Manager, *workerConn) error
+		reachable workerReachable
+		retired   bool
+		inherited time.Time
+		want      time.Time
+	}{
+		{"recovery: ejected", recoverIt, workerUnresponsive, true, time.Time{}, lastTransition},
+		{"recovery: earlier attempt failed", recoverIt, workerUnresponsive, false, inherited, inherited},
+		{"recovery: recovered, then ejected again", recoverIt, workerUnresponsive, true, inherited, lastTransition},
+		{"recovery: never joined", recoverIt, workerUnresponsive, false, time.Time{}, time.Time{}},
+		{"worker-add: ejected", readd, workerUnresponsive, true, time.Time{}, lastTransition},
+		{"worker-add: healthy after an old outage", readd, workerReachableOk, false, inherited, time.Time{}},
+		{"worker-add: taken down", readd, workerDown, true, time.Time{}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{log: newLogger(DISABLED), ctx: context.Background(), workerTiming: timing}
+			w := testWorkerConn(tc.reachable)
+			w.done = make(chan struct{})
+			w.retired.Store(tc.retired)
+			w.unplacedSince = tc.inherited
+			w.since.Store(lastTransition.UnixNano())
+			m.workers = map[string]*workerConn{w.ip: w}
+			m.db = workerDB(t, w.ip)
+
+			if err := tc.replace(m, w); err != nil {
+				t.Fatal(err)
+			}
+			fresh := m.workers[w.ip]
+			if fresh == w {
+				t.Fatal("the conn was not replaced")
+			}
+			t.Cleanup(func() { close(fresh.done) })
+			if !fresh.unplacedSince.Equal(tc.want) {
+				t.Errorf("outage start %s, want %s", fresh.unplacedSince, tc.want)
+			}
+		})
 	}
 }
