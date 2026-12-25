@@ -19,7 +19,7 @@
 # after a FROM belongs to that stage alone and reads empty in a later FROM.
 ARG DIND_VERSION=29.6.0
 
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 # CGO for go-sqlite3, as in the release workflow (there against glibc).
 RUN apk add --no-cache build-base
 WORKDIR /src

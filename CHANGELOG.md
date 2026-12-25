@@ -5,6 +5,75 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] — 2026-12-25
+
+### Changed
+
+**Worker ejections and recoveries are logged at `warn`** ([#86](https://github.com/CyLabAcademy/cork/pull/86)).
+They were at `info`, so a daemon running at `warn` never showed them. The
+recovery says how long the worker was out of placement. First joins and
+`worker-down` stay at `info`.
+
+**Built with Go 1.27** ([#88](https://github.com/CyLabAcademy/cork/pull/88)),
+which `go.mod` now requires. The macOS binaries need macOS 13 or later.
+
+### Fixed
+
+**`cork-build build` rebuilds only the schemas it is given** ([#87](https://github.com/CyLabAcademy/cork/pull/87)).
+It used to rebuild every changed challenge in the tree, whichever schema it
+belonged to, but handed over only the named schemas. The others' artifact
+bundles were replaced while their orchestrator went on serving the old images,
+so downloads could stop matching running instances. Now another schema's build
+keeps its images and its bundle, is reported as `Stale`, and is rebuilt when
+its own schema is built. A run ends by listing what it left.
+
+### Upgrading
+
+- Nothing migrates. Upgrade the build plane and its orchestrators together:
+  `cork-build` warns when their versions differ.
+- If an earlier `cork-build build` named only some of the schemas, build all of
+  them once after upgrading. That brings the orchestrators level with any
+  bundles it replaced.
+- `cork-build update` still rebuilds every schema's builds and replaces their
+  bundles. Follow it with a `build` of every schema it touched.
+
+## [1.5.0] — 2026-12-18
+
+### Changed
+
+**Moving a challenge from on-demand to a fixed count stops learners' running
+instances of it** ([#76](https://github.com/CyLabAcademy/cork/pull/76)).
+
+**`update` lists challenges it couldn't remove under "Not found, not removed"**
+([#80](https://github.com/CyLabAcademy/cork/pull/80)) instead of "Removed". `/update` returns one error per
+schema that still builds them.
+
+### Fixed
+
+**Changing a challenge between persistent and on-demand retires the old kind's
+instances** ([#76](https://github.com/CyLabAcademy/cork/pull/76)). Changing
+`instance_count` between `-1` and a fixed count used to leave the old instances
+running. After a switch to on-demand, the persistent containers kept their
+ports. After a switch back, learners' instances were kept as the fixed set. Each
+instance now records the kind it was launched as, and the converge stops
+instances of the other kind.
+
+**`cork-build build` fails a deploy whose scan of the challenge directory had
+errors** ([#80](https://github.com/CyLabAcademy/cork/pull/80)). It still builds
+and hands over everything else, then exits non-zero and prints the errors as
+`error:`. Two cases used to finish green and now fail: a challenge that doesn't
+parse, and a challenge removed from the directory that a schema still builds,
+which surfaced as `FOREIGN KEY constraint failed`. That error now names the
+schema and how to fix it. Retiring a challenge and dropping it from its schema
+in the same change still deploys cleanly.
+
+### Upgrading
+
+- The database migrates in place. It adds `instances.dynamic` and fills it from
+  each build's current `instance_count`.
+- 1.4.0 can't read the instances table once it has the new column. Before
+  rolling back, run `ALTER TABLE instances DROP COLUMN dynamic`.
+
 ## [1.4.0] — 2026-11-25
 
 ### Added
@@ -472,6 +541,8 @@ fallback goes, a build plane needs both.
 4. A single-host deployment needs no build plane: leave `CORK_BUILD_PLANE` unset
    and `corkd` builds on its own docker daemon, as cmgr did.
 
+[1.6.0]: https://github.com/CyLabAcademy/cork/releases/tag/v1.6.0
+[1.5.0]: https://github.com/CyLabAcademy/cork/releases/tag/v1.5.0
 [1.4.0]: https://github.com/CyLabAcademy/cork/releases/tag/v1.4.0
 [1.3.0]: https://github.com/CyLabAcademy/cork/releases/tag/v1.3.0
 [1.2.1]: https://github.com/CyLabAcademy/cork/releases/tag/v1.2.1

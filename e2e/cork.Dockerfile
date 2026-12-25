@@ -2,7 +2,7 @@
 # cork (corkd, cork and cork-build) built from this checkout, for the
 # e2e compose stack. Build context is the repository root:
 #   docker build -f e2e/cork.Dockerfile .
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 # CGO for go-sqlite3, as in the release workflow (there against glibc).
 RUN apk add --no-cache build-base
 WORKDIR /src
