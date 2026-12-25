@@ -127,6 +127,8 @@ func infoCommand(mgr *cork.Manager, args []string) int {
 // orchestrator learns of a rebuild only through a hand-over, and a hand-over
 // is made per schema, which this command is not given. So an update rebuilds
 // and pushes here, and `build` is what puts the result in front of anyone.
+// Except the artifact bundles, which an artifact server publishes as they are
+// written: follow an update with a build of every schema it touched.
 // The reading form, --dry-run, carries no such caveat.
 func updateCommand(mgr *cork.Manager, args []string) int {
 	set := commandFlags("update", "[<path>]")

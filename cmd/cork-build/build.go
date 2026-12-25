@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,13 +70,13 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 	// Where each schema's artifact bundles go: a directory per destination
 	// under CORK_ARTIFACT_DIR, so one build plane's artifacts stay sorted for
 	// the orchestrators they belong to and an artifact server can watch one
-	// per destination. Before the scan below, because that scan rebuilds
-	// every build of a challenge whose source has moved -- builds of any
-	// schema on this plane, not only the ones named here -- and those bundles
-	// belong in their own destinations' directories too.
+	// per destination. Before the scan below, because that scan rebuilds the
+	// builds of these schemas whose source has moved.
 	namespaces := map[string]string{}
+	names := make([]string, 0, len(schemas))
 	for _, schema := range schemas {
 		namespaces[schema.Name] = schema.Destination
+		names = append(names, schema.Name)
 	}
 	if err := mgr.SetArtifactNamespaces(namespaces); err != nil {
 		return runtimeError(err)
@@ -87,8 +88,13 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 	// stop the deploy -- a challenge that does not parse is one no schema can
 	// name without the converge below failing on it too, and a corpus is
 	// larger than an event -- but they fail the run once it is done.
+	//
+	// Only these schemas' builds are rebuilt. Another schema's would replace
+	// its published artifact bundle with no hand-over to follow, so players
+	// would download files that do not match what its orchestrator runs.
+	scan := cork.UpdateOptions{Schemas: names}
 	fmt.Println("scanning the challenge directory")
-	updates := mgr.Update("")
+	updates := mgr.UpdateWithOptions("", scan)
 	// A challenge retired from the tree and its schema in one change is
 	// held by that schema's builds until the converge below drops them.
 	rescan := stillBuiltOnly(updates.Errors)
@@ -130,7 +136,7 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 	}
 	if rescan {
 		fmt.Println("scanning the challenge directory again")
-		updates = mgr.Update("")
+		updates = mgr.UpdateWithOptions("", scan)
 		for _, err := range updates.Errors {
 			fmt.Fprintf(os.Stderr, "error: %s\n", err)
 		}
@@ -222,10 +228,30 @@ func buildCommand(mgr *cork.Manager, servers []string, dests *destinations, args
 		fmt.Fprintf(os.Stderr, "error: the scan of the challenge directory reported %d error(s), printed after 'scanning the challenge directory'; the deploy did not stop for them\n", len(updates.Errors))
 		failed = true
 	}
+	// Last, where an operator reading the end of a long log sees it.
+	fmt.Print(deferredSummary(updates.Deferred))
 	if failed {
 		return RUNTIME_ERROR
 	}
 	return NO_ERROR
+}
+
+// deferredSummary names what the scan left for other schemas' own deploys, or
+// is empty when it left nothing.
+func deferredSummary(deferred map[string][]cork.ChallengeId) string {
+	if len(deferred) == 0 {
+		return ""
+	}
+	var out strings.Builder
+	out.WriteString("not rebuilt, because this run does not name their schema; they keep serving what was last deployed until it is built:\n")
+	for _, schema := range slices.Sorted(maps.Keys(deferred)) {
+		ids := make([]string, 0, len(deferred[schema]))
+		for _, id := range deferred[schema] {
+			ids = append(ids, string(id))
+		}
+		fmt.Fprintf(&out, "  %s: %s\n", schema, strings.Join(ids, ", "))
+	}
+	return out.String()
 }
 
 // stillBuiltOnly reports a scan whose only errors are removals refused for
