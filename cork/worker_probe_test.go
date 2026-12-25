@@ -1,6 +1,7 @@
 package cork
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -555,5 +556,78 @@ func TestOneSlowContainerListIsNotFatal(t *testing.T) {
 	}
 	if d.lists.Load() < 2 {
 		t.Fatal("the store was never listed again, so nothing could have cleared the suspicion and this proved nothing")
+	}
+}
+
+// Production logs at warn, so an ejection and the recovery that ends it must
+// both show there, the recovery with how long the worker was out. A worker
+// joining placement for the first time is routine and stays at info.
+func TestEjectionAndRecoveryLogAtWarn(t *testing.T) {
+	var logged bytes.Buffer
+	m := &Manager{log: captureLog(&logged)}
+
+	w := testWorkerConn(workerReachableOk)
+	m.setReachable(w, workerUnresponsive, "ping refused")
+	if got := logged.String(); !strings.Contains(got, "WARN:") || !strings.Contains(got, "worker 10.0.0.1: ok -> unresponsive (ping refused)") {
+		t.Errorf("ejection not logged at warn; log:\n%s", got)
+	}
+
+	logged.Reset()
+	recovered := testWorkerConn(workerUnresponsive)
+	recovered.fromRecovery = true
+	recovered.unplacedSince = time.Now().Add(-5 * time.Minute)
+	m.setReachable(recovered, workerReachableOk, "")
+	if got := logged.String(); !strings.Contains(got, "WARN:") || !strings.Contains(got, "worker 10.0.0.1: unresponsive -> ok after 5m0s out of placement") {
+		t.Errorf("recovery not logged at warn with its outage; log:\n%s", got)
+	}
+
+	logged.Reset()
+	m.setReachable(testWorkerConn(workerUnresponsive), workerReachableOk, "")
+	if got := logged.String(); got != "" {
+		t.Errorf("a first join logged at warn: %s", got)
+	}
+}
+
+// The outage a recovery reports runs from when the worker last left
+// placement, not from the latest failed attempt, which would understate it.
+func TestRecoveryCarriesTheOutageStart(t *testing.T) {
+	timing := probeTiming()
+	timing.controlTimeout = 5 * time.Millisecond
+	timing.pollInterval = 5 * time.Millisecond
+	timing.pingTimeout = 5 * time.Millisecond
+	timing.maxMisses = 1
+	outageStart := time.Now().Add(-time.Hour)
+	lastTransition := time.Now().Add(-time.Minute)
+
+	for _, tc := range []struct {
+		name      string
+		retired   bool
+		inherited time.Time
+		want      time.Time
+	}{
+		{"left placement", true, time.Time{}, lastTransition},
+		{"failed recovery attempt", false, outageStart, outageStart},
+		{"recovered, then ejected again", true, outageStart, lastTransition},
+		{"never joined since startup", false, time.Time{}, lastTransition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{log: newLogger(DISABLED), ctx: context.Background(), workerTiming: timing}
+			w := testWorkerConn(workerUnresponsive)
+			w.done = make(chan struct{})
+			w.retired.Store(tc.retired)
+			w.unplacedSince = tc.inherited
+			w.since.Store(lastTransition.UnixNano())
+			m.workers = map[string]*workerConn{w.ip: w}
+
+			m.recoverWorker(w)
+			fresh := m.workers[w.ip]
+			if fresh == w {
+				t.Fatal("recovery did not replace the conn")
+			}
+			t.Cleanup(func() { close(fresh.done) })
+			if !fresh.unplacedSince.Equal(tc.want) {
+				t.Errorf("outage start %s, want %s", fresh.unplacedSince, tc.want)
+			}
+		})
 	}
 }

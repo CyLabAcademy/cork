@@ -352,6 +352,10 @@ type workerConn struct {
 	// failure to escalate against, where a box that has simply never come up
 	// is not.
 	fromRecovery bool
+	// unplacedSince is when the worker this conn recovers last left
+	// placement, carried across failed attempts so the recovery log reports
+	// the whole outage. Zero unless fromRecovery; same write rule.
+	unplacedSince time.Time
 	// daemonFailed is set the first time something actually fails against
 	// this worker's daemon, and separates the two ways a conn can be
 	// unresponsive: not yet proved reachable, or proved unreachable. Every
@@ -449,7 +453,7 @@ func (m *Manager) initWorkers() error {
 			m.log.infof("worker %s: down since %s, as worker-down left it; worker-add returns it to placement",
 				row.Ip, downSince.UTC().Format(time.RFC3339))
 		}
-		w, err := m.newWorkerConn(row.Ip, row.Public, false, downSince)
+		w, err := m.newWorkerConn(row.Ip, row.Public, time.Time{}, downSince)
 		if err != nil {
 			return err
 		}
@@ -486,9 +490,10 @@ func workerTLSConfig() (*tls.Config, error) {
 	return cfg, nil
 }
 
-// newWorkerConn builds a worker's conn and starts it. downSince is non-zero
-// only for a worker initWorkers restores down.
-func (m *Manager) newWorkerConn(ip, public string, fromRecovery bool, downSince time.Time) (*workerConn, error) {
+// newWorkerConn builds a worker's conn and starts it. unplacedSince is
+// non-zero only for a conn recoverWorker builds, and downSince only for a
+// worker initWorkers restores down.
+func (m *Manager) newWorkerConn(ip, public string, unplacedSince, downSince time.Time) (*workerConn, error) {
 	tlsCfg, err := workerTLSConfig()
 	if err != nil {
 		m.log.errorf("could not load worker TLS material: %s", err)
@@ -550,8 +555,9 @@ func (m *Manager) newWorkerConn(ip, public string, fromRecovery bool, downSince 
 		w.reason.Store(&reason)
 	}
 	// Before the goroutine below exists, which is the only thing that makes
-	// this plain field safe to read from it.
-	w.fromRecovery = fromRecovery
+	// these plain fields safe to read from it.
+	w.fromRecovery = !unplacedSince.IsZero()
+	w.unplacedSince = unplacedSince
 	go m.runWorker(w)
 	return w, nil
 }
@@ -972,9 +978,17 @@ func (m *Manager) setReachable(w *workerConn, to workerReachable, reason string)
 				close(w.unreachCh)
 			}
 		}
-		if reason != "" {
+		// Ejection and its recovery at WARN, so production's default level
+		// shows how often workers drop out of placement and for how long.
+		switch {
+		case prev == workerReachableOk && to == workerUnresponsive:
+			m.log.warnf("worker %s: %s -> %s (%s)", w.ip, prev, to, reason)
+		case to == workerReachableOk && w.fromRecovery:
+			m.log.warnf("worker %s: %s -> %s after %s out of placement", w.ip, prev, to,
+				time.Since(w.unplacedSince).Round(time.Second))
+		case reason != "":
 			m.log.infof("worker %s: %s -> %s (%s)", w.ip, prev, to, reason)
-		} else {
+		default:
 			m.log.infof("worker %s: %s -> %s", w.ip, prev, to)
 		}
 		return true
@@ -1064,7 +1078,14 @@ func (m *Manager) recoverWorker(w *workerConn) {
 		return
 	}
 
-	fresh, err := m.newWorkerConn(w.ip, w.public, true, time.Time{})
+	// A conn that left placement (retired) did so at its last transition; one
+	// that never joined has been out since the outage it inherited, or since
+	// it was built.
+	unplaced := w.unplacedSince
+	if w.retired.Load() || unplaced.IsZero() {
+		unplaced = time.Unix(0, w.since.Load())
+	}
+	fresh, err := m.newWorkerConn(w.ip, w.public, unplaced, time.Time{})
 	if err != nil {
 		// Rebuilding the client failed (TLS material unreadable): leave the
 		// worker ejected and try again on the next probe.
@@ -1080,8 +1101,8 @@ func (m *Manager) recoverWorker(w *workerConn) {
 	m.workers[w.ip] = fresh
 	close(w.done)
 	w.cli.Close()
-	m.log.infof("worker %s: answering again after %s; reconnecting and reconciling before it takes placements",
-		w.ip, time.Since(time.Unix(0, w.since.Load())).Round(time.Second))
+	m.log.infof("worker %s: answering again after %s out of placement; reconnecting and reconciling before it takes placements",
+		w.ip, time.Since(unplaced).Round(time.Second))
 }
 
 // downReason is the reason a down worker reports, whether it was taken down
@@ -1325,7 +1346,7 @@ func (m *Manager) AddWorker(ip, public string) error {
 		}
 	}
 
-	w, err := m.newWorkerConn(ip, public, false, time.Time{})
+	w, err := m.newWorkerConn(ip, public, time.Time{}, time.Time{})
 	if err != nil {
 		return err
 	}
