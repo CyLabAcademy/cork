@@ -346,4 +346,4 @@ drive other content with `cork`.
 - The docker socket mount aside, nothing here touches the host daemon: every
   challenge image and container lives inside the dind daemons.
 - cork-telemetry is pinned to a release (`CORK_TELEMETRY_REF` in
-  `telemetry.Dockerfile`); the ansible role installs the latest release.
+  `telemetry.Dockerfile`). Keep it at the version production runs.

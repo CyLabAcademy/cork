@@ -2,9 +2,9 @@
 # cork-telemetry, the worker health agent corkd polls on :2136, built from
 # its upstream repository at a pinned tag. The multihost_docker role installs
 # the same project's release binary.
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 ARG CORK_TELEMETRY_REPO=https://github.com/CyLabAcademy/cork-telemetry
-ARG CORK_TELEMETRY_REF=v0.0.1
+ARG CORK_TELEMETRY_REF=v0.0.3
 RUN apk add --no-cache git
 RUN git clone --depth 1 --branch "${CORK_TELEMETRY_REF}" "${CORK_TELEMETRY_REPO}" /src
 WORKDIR /src
