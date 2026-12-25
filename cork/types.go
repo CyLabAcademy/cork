@@ -300,7 +300,10 @@ type ChallengeUpdates struct {
 	Stale      []*ChallengeMetadata `json:"stale"`
 	Removed    []*ChallengeMetadata `json:"removed"`
 	Unmodified []*ChallengeMetadata `json:"unmodified"`
-	Errors     []error              `json:"errors"`
+	// Deferred names, by schema, the challenges an update limited to other
+	// schemas (UpdateOptions.Schemas) left at an earlier generation.
+	Deferred map[string][]ChallengeId `json:"deferred,omitempty"`
+	Errors   []error                  `json:"errors"`
 }
 
 type BuildId int64

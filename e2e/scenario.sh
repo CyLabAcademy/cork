@@ -2032,11 +2032,77 @@ EOF
     fail "remove-schema did not say the argument was a file: $(tail -c 300 "$RT/remove4.log")"
   note "removing a schema that is nowhere, or naming a file instead of a schema, is refused rather than reported as done"
 
+  # 4. A deploy limited to one schema leaves another's artifacts alone. Both
+  #    name this challenge and its source changes; only the schema being
+  #    deployed may be rebuilt, because replacing the other's bundle publishes
+  #    files its orchestrator has no matching image for. On a tree of its own,
+  #    since it edits a source file.
+  mkdir -p "$RT/tree"
+  cp -r "$CHALLENGES/$(dirname "$MAKE_META")" "$RT/tree/"
+  RT_TREE="$RT/tree/$(basename "$(dirname "$MAKE_META")")"
+  rt_schema() { # rt_schema <name> ; both on library, told apart by flag format
+    cat >"$RT/$1.yaml" <<EOF
+name: $1
+destination: library
+flag_format: $1{%s}
+challenges:
+  $CH_MAKE:
+    seeds: [$MK_SEED_RT]
+    instance_count: -1
+EOF
+  }
+  rt_schema scopeda
+  rt_schema scopedb
+  scoped_build() { # scoped_build <log> <schema>...
+    local log=$1 s files=()
+    shift
+    for s in "$@"; do files+=("$RT/$s.yaml"); done
+    rt_build --dir "$RT/tree" build "${files[@]}" >"$RT/$log" 2>&1 ||
+      fail "cork-build build $* failed: $(tail -c 800 "$RT/$log")"
+  }
+  scoped_field() { # scoped_field <schema> <build field>, as the orchestrator has it
+    curl -sS --fail-with-body --max-time 30 "$RT_A/schemas/$1" | jq -r ".[0].builds[0].$2"
+  }
+  scoped_build scoped1.log scopeda scopedb
+  a_bundle="$RT/built/library/$(scoped_field scopeda id).tar.gz"
+  b_bundle="$RT/built/library/$(scoped_field scopedb id).tar.gz"
+  a_sum=$(scoped_field scopeda checksum)
+  b_sum=$(scoped_field scopedb checksum)
+  cp "$a_bundle" "$RT/a.before"
+
+  printf '\n/* edited by the e2e scenario */\n' >>"$RT_TREE/BinEx101.c"
+  scoped_build scoped2.log scopedb
+  [[ "$(scoped_field scopedb checksum)" != "$b_sum" ]] ||
+    fail "deploying scopedb did not rebuild its own build of a changed challenge"
+  [[ "$(tar -xzOf "$b_bundle" BinEx101.c)" == *"edited by the e2e scenario"* ]] ||
+    fail "scopedb was deployed and its bundle still holds the old source"
+  same_bytes "$a_bundle" "$RT/a.before" ||
+    fail "deploying only scopedb replaced scopeda's artifact bundle: players of scopeda would download files that do not match the image its orchestrator still runs"
+  [[ "$(scoped_field scopeda checksum)" == "$a_sum" ]] ||
+    fail "deploying only scopedb changed scopeda on the orchestrator"
+  grep -q "^  scopeda: $CH_MAKE\$" "$RT/scoped2.log" ||
+    fail "the deploy did not say it left scopeda's build of $CH_MAKE behind: $(tail -c 400 "$RT/scoped2.log")"
+
+  # Its own deploy then brings image and bundle forward together.
+  scoped_build scoped3.log scopeda
+  [[ "$(scoped_field scopeda checksum)" != "$a_sum" ]] ||
+    fail "deploying scopeda did not rebuild the build an earlier limited deploy left behind"
+  [[ "$(tar -xzOf "$a_bundle" BinEx101.c)" == *"edited by the e2e scenario"* ]] ||
+    fail "scopeda was deployed and its bundle still holds the old source"
+  if grep -q "not rebuilt, because" "$RT/scoped3.log"; then
+    fail "nothing is left behind and the deploy still reports something: $(tail -c 400 "$RT/scoped3.log")"
+  fi
+  for s in scopeda scopedb; do
+    rt_build remove-schema "$s" >"$RT/remove-$s.log" 2>&1 ||
+      fail "removing $s failed: $(tail -c 400 "$RT/remove-$s.log")"
+  done
+  note "a deploy limited to one schema left the other's bundle byte for byte as it was, and the other's own deploy brought it forward"
+
   kill "$RT_A_CORKD" "$RT_B_CORKD" >/dev/null 2>&1 || true
   wait "$RT_A_CORKD" "$RT_B_CORKD" 2>/dev/null || true
   RT_A_CORKD=""; RT_B_CORKD=""
   rm -rf "$RT"
-  ok "a schema went to the destination it names and not to the other orchestrator; migrating it moved the schema in ${took}s with the image untouched in the registry and nothing rebuilt; removing it by name alone found the orchestrator serving it and destroyed the builds, the tag, this plane's own rows and the bundle in its destination directory; building it again brought it back"
+  ok "a schema went to the destination it names and not to the other orchestrator; migrating it moved the schema in ${took}s with the image untouched in the registry and nothing rebuilt; removing it by name alone found the orchestrator serving it and destroyed the builds, the tag, this plane's own rows and the bundle in its destination directory; building it again brought it back; a deploy limited to one schema left the artifacts of the other alone"
 else
   deselect "routing and migration between two orchestrators"
 fi

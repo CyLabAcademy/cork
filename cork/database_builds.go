@@ -2,6 +2,7 @@ package cork
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -427,8 +428,9 @@ func (m *Manager) queryForSchemas() ([]string, error) {
 
 // staleBuildIds lists the builds of a challenge produced from a source
 // generation other than the one the challenge row records: their last rebuild
-// failed after updateChallenges had committed the new metadata, so they still
-// serve an earlier generation. Unbuilt rows (no flag, no generation) are not
+// failed after updateChallenges had committed the new metadata, or was left to
+// their own schema's deploy (UpdateOptions.Schemas), so they still serve an
+// earlier generation. Unbuilt rows (no flag, no generation) are not
 // stale — they have nothing to serve and are built by their schema's converge.
 func (m *Manager) staleBuildIds(cMeta *ChallengeMetadata) ([]BuildId, error) {
 	ids := []BuildId{}
@@ -452,6 +454,92 @@ func (m *Manager) allBuildIds(cMeta *ChallengeMetadata) ([]BuildId, error) {
 		return nil, err
 	}
 	return ids, nil
+}
+
+// onlySchemas narrows a rebuild selector to the builds of the named schemas.
+func (m *Manager) onlySchemas(selectBuilds func(*ChallengeMetadata) ([]BuildId, error), schemas []string) func(*ChallengeMetadata) ([]BuildId, error) {
+	return func(cMeta *ChallengeMetadata) ([]BuildId, error) {
+		selected, err := selectBuilds(cMeta)
+		if err != nil || len(selected) == 0 {
+			return selected, err
+		}
+		rows := []struct {
+			Id     BuildId
+			Schema string
+		}{}
+		if err := m.db.Select(&rows, "SELECT id, schema FROM builds WHERE challenge = ?;", cMeta.Id); err != nil {
+			m.log.errorf("failed to look up the schemas of the builds of %s: %s", cMeta.Id, err)
+			return nil, err
+		}
+		schemaOf := make(map[BuildId]string, len(rows))
+		for _, row := range rows {
+			schemaOf[row.Id] = row.Schema
+		}
+		return slices.DeleteFunc(selected, func(id BuildId) bool {
+			return !slices.Contains(schemas, schemaOf[id])
+		}), nil
+	}
+}
+
+// supersededSource marks a build as made from an earlier generation when its
+// source checksum alone would not say so. Not 0, which the migration in
+// migrateBuildSourceChecksums stamps as current on every start.
+const supersededSource uint32 = 1
+
+// supersedeSkippedBuilds marks the builds an update limited to `schemas` is
+// about to skip whose source checksum matches the tree's but whose content
+// identity does not: a changed challenge type is in the identity and not in
+// the source. Unmarked, nothing would rebuild them and every hand-over of
+// them would be refused.
+func (m *Manager) supersedeSkippedBuilds(cMeta *ChallengeMetadata, schemas []string) error {
+	rows := []struct {
+		Id       BuildId
+		Schema   string
+		Format   string
+		Checksum uint32
+	}{}
+	err := m.db.Select(&rows,
+		"SELECT id, schema, format, checksum FROM builds WHERE challenge = ? AND flag != '' AND sourcechecksum = ?;",
+		cMeta.Id, cMeta.SourceChecksum)
+	if err != nil {
+		m.log.errorf("failed to look up the builds of %s: %s", cMeta.Id, err)
+		return err
+	}
+	for _, row := range rows {
+		if slices.Contains(schemas, row.Schema) ||
+			row.Checksum == m.buildContentChecksum(cMeta.SourceChecksum, row.Format, cMeta.ChallengeType) {
+			continue
+		}
+		if _, err := m.db.Exec("UPDATE builds SET sourcechecksum = ? WHERE id = ?;", supersededSource, row.Id); err != nil {
+			m.log.errorf("failed to mark build %d of %s as superseded: %s", row.Id, cMeta.Id, err)
+			return err
+		}
+	}
+	return nil
+}
+
+// deferredBuilds names, by schema, the challenges with a stale build in a
+// schema other than those given.
+func (m *Manager) deferredBuilds(schemas []string) (map[string][]ChallengeId, error) {
+	rows := []struct {
+		Schema    string
+		Challenge ChallengeId
+	}{}
+	err := m.db.Select(&rows, `SELECT DISTINCT b.schema, b.challenge FROM builds AS b
+		JOIN challenges AS c ON c.id = b.challenge
+		WHERE b.flag != '' AND b.sourcechecksum != c.sourcechecksum
+		ORDER BY b.schema, b.challenge;`)
+	if err != nil {
+		m.log.errorf("failed to look up the builds left for other schemas: %s", err)
+		return nil, err
+	}
+	deferred := map[string][]ChallengeId{}
+	for _, row := range rows {
+		if !slices.Contains(schemas, row.Schema) {
+			deferred[row.Schema] = append(deferred[row.Schema], row.Challenge)
+		}
+	}
+	return deferred, nil
 }
 
 // staleChallengeSet names every challenge with a build staleBuildIds would

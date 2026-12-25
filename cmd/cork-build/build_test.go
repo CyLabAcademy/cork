@@ -324,3 +324,13 @@ func TestStillBuiltOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestDeferredSummary(t *testing.T) {
+	if got := deferredSummary(nil); got != "" {
+		t.Errorf("deferredSummary(nil) = %q, want nothing", got)
+	}
+	got := deferredSummary(map[string][]cork.ChallengeId{"zeta": {"a/one"}, "alpha": {"a/one", "b/two"}})
+	if want := "  alpha: a/one, b/two\n  zeta: a/one\n"; !strings.HasSuffix(got, want) {
+		t.Errorf("deferredSummary = %q, want it to end %q", got, want)
+	}
+}

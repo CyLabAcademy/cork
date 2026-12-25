@@ -279,6 +279,13 @@ type UpdateOptions struct {
 	// same docker daemon that built identical content), and cork cannot see
 	// those references.
 	PruneOldImages bool
+	// Schemas limits the rebuilds to these schemas' builds; empty means every
+	// build. The scan and the metadata still cover the whole tree. Another
+	// schema's outdated build keeps its images and artifact bundle, is
+	// reported in ChallengeUpdates.Deferred, and stays Stale until an update
+	// that covers its schema. For a build plane, which runs no instances:
+	// those of a skipped build are not restarted onto changed options.
+	Schemas []string
 }
 
 // This will update the global system state based off the changes that are
@@ -328,8 +335,30 @@ func (m *Manager) UpdateWithOptions(fp string, options UpdateOptions) *Challenge
 	// previous generation, which for a Refreshed challenge is normally
 	// nothing. The buckets are disjoint, so the two share one pass.
 	leftovers := append(append([]*ChallengeMetadata{}, cu.Refreshed...), cu.Stale...)
-	cu.Errors = append(cu.Errors, m.updateChallenges(leftovers, m.staleBuildIds, options.PruneOldImages)...)
-	cu.Errors = append(cu.Errors, m.updateChallenges(cu.Updated, m.allBuildIds, options.PruneOldImages)...)
+	updated, staleBuilds, allBuilds := cu.Updated, m.staleBuildIds, m.allBuildIds
+	if len(options.Schemas) > 0 {
+		staleBuilds = m.onlySchemas(staleBuilds, options.Schemas)
+		allBuilds = m.onlySchemas(allBuilds, options.Schemas)
+		// Marked before the challenge row moves on. One that cannot be marked
+		// is left as it was, so the next scan reports it Updated again.
+		updated = nil
+		for _, cMeta := range cu.Updated {
+			if err := m.supersedeSkippedBuilds(cMeta, options.Schemas); err != nil {
+				cu.Errors = append(cu.Errors, err)
+				continue
+			}
+			updated = append(updated, cMeta)
+		}
+	}
+	cu.Errors = append(cu.Errors, m.updateChallenges(leftovers, staleBuilds, options.PruneOldImages)...)
+	cu.Errors = append(cu.Errors, m.updateChallenges(updated, allBuilds, options.PruneOldImages)...)
+	if len(options.Schemas) > 0 {
+		deferred, err := m.deferredBuilds(options.Schemas)
+		if err != nil {
+			cu.Errors = append(cu.Errors, err)
+		}
+		cu.Deferred = deferred
+	}
 
 	if len(cu.Errors) == 0 {
 		err := m.removeChallenges(cu.Removed)

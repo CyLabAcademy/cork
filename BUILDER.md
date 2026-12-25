@@ -178,6 +178,13 @@ no orchestrator attached. It reads the schema files an event is defined by,
 scans `CORK_DIR`, builds and pushes every build those schemas name, and hands
 the finished builds to one or more orchestrators over `PUT /challenges/<id>`.
 
+The scan covers the whole tree, but only the named schemas' builds are rebuilt.
+Another schema's build of a changed challenge keeps its images and its artifact
+bundle, so its downloads go on matching what its orchestrator runs; the run ends
+by listing what it left, and building that schema brings it up to date. A plain
+`cork-build update` has no such limit: it rebuilds every schema's builds and
+replaces their published bundles, so build every schema it touched afterwards.
+
 ```
 cork-build build event.yaml practice.yaml          # to the destinations they name
 cork-build --server https://orchestrator:4200 build event.yaml
@@ -496,6 +503,8 @@ challenge still costs a tag resolution on every build of it. Pin all of them.
   (`builds.sourcechecksum`), so the difference is reported as `Stale` by every
   `update` and `update --dry-run` until a rebuild succeeds, and `update`
   rebuilds exactly those builds. Nothing has to be edited to make it happen.
+  On a build plane, `Stale` also covers builds a limited `cork-build build`
+  left for their own schema's deploy.
 - **Put the whole challenge fleet into maintenance for the rebuild.** cork
   serializes updates and schema operations against each other (one at a time,
   the rest wait), but nothing stops the platform from

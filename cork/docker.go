@@ -311,7 +311,7 @@ func (m *Manager) generateBuilds(builds []*BuildMetadata) error {
 	// Stale is not drift in the tree — nothing changed on disk, or the
 	// verdict would have been one of the above — but a build of this
 	// challenge still serves an earlier generation because its rebuild
-	// failed. Worth naming when there is nothing to build; not a reason to
+	// failed or was deferred to its own schema's deploy. Worth naming when there is nothing to build; not a reason to
 	// refuse a build that is wanted, which is built from the current tree.
 	stale := inList(updates.Stale)
 
@@ -328,7 +328,7 @@ func (m *Manager) generateBuilds(builds []*BuildMetadata) error {
 		case metadataChanged:
 			m.log.warnf("metadata for '%s' has changed since last update; run 'update' to refresh it (images are unaffected, unless an earlier rebuild failed)", cMeta.Id)
 		case stale:
-			m.log.warnf("a build of '%s' was produced from an earlier source generation (its rebuild failed); run 'update' to rebuild it", cMeta.Id)
+			m.log.warnf("a build of '%s' was produced from an earlier source generation (its rebuild failed, or was left to its own schema's deploy); run 'update' to rebuild it", cMeta.Id)
 		case removed:
 			m.log.warnf("source for '%s' can no longer be found; its existing builds are stale", cMeta.Id)
 		}
